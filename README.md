@@ -88,6 +88,19 @@ models.
 
 Batch sizes 16 and 128.
 
+## Dense operator semantics
+
+The dense logical workload is locked to `Dense_Model_Operator_Alignment/`.
+Llama uses RMSNorm, RoPE, separate Q/K/V projections and a three-matrix SwiGLU
+FFN; GPT uses LayerNorm, learned-position embedding addition, fused QKV and a
+two-matrix GELU FFN. The graph also includes exact causal QK/PV work,
+scale+softmax, activations, residual adds, final norm, and a last-token-only LM
+head. B=128 is the linear batch extension of the B=16 reference.
+
+The alignment package does not define vector-operator HBM traffic, so these
+operators are compute-only in the latency model. Existing hardware peaks, MFU,
+HBM, communication, parallel-plan and overlap assumptions are unchanged.
+
 ## Parallel strategy
 
 `hpca27/strategy.py` enumerates every `(tp, dp, pp[, ep])` split of the machine,
@@ -124,12 +137,11 @@ in `output/plan_search.csv`.
 
 Analytical, no discrete-event simulation.
 
-- **`hpca27/ops.py`** — every op is a GEMM: `t = max(2mkn/rate, bytes/HBM_BW)`.
-  Attention is two GEMMs whose `(m,k,n)` are chosen so `2mkn` is the right FLOP
-  count, with `flop_scale=0.5` for causal masking and explicit HBM element
-  counts (flash-attention: the S matrix never touches HBM). With
-  `P = sum_i(S_i^2)`, QK^T is `(heads_local, head_dim, P)` — so variable-length
-  batches are exact, not approximated by a mean.
+- **`hpca27/ops.py`** — GEMMs use
+  `t = max(2mkn/rate, bytes/HBM_BW)`; nonlinear/vector operators use the
+  alignment trace's equivalent-op counts without inferred HBM traffic. Dense
+  attention uses the exact `P = sum_i S_i(S_i+1)/2` causal-pair count and
+  explicit flash-attention-style HBM element counts.
 - **`hpca27/topology.py`** — `SwitchDomain` / `Hierarchical` / `Mesh2D`, each
   with `allreduce` / `reduce_scatter` / `allgather` / `all2all` / `p2p`.
   Every fabric has a configurable sustained-bandwidth utilization factor, so

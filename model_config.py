@@ -93,6 +93,12 @@ class dense_model:
     # 0 means "hidden_dim // heads"; set explicitly when the model's q/k/v
     # projections are not square with respect to hidden_dim.
     head_dim: int = 0
+    # Logical architecture used by the prefill operator graph.  Defaults match
+    # the Llama-family dense models; GPT-like models override these fields.
+    ffn_type: str = 'swiglu'          # swiglu | gelu
+    norm_type: str = 'rmsnorm'        # rmsnorm | layernorm
+    position_type: str = 'rope'       # rope | learned
+    qkv_fused: bool = False
 
 # Specific models configurations
 
@@ -199,6 +205,10 @@ GPT3_76B = dense_model(
     inter_dim = 40960,
     layers = 60,
     heads = 80,
+    ffn_type = 'gelu',
+    norm_type = 'layernorm',
+    position_type = 'learned',
+    qkv_fused = True,
 )
 
 OPT_175B = dense_model(
@@ -221,7 +231,11 @@ GPT3_175B = dense_model(
     hidden_dim = 12288,
     inter_dim= 49152,
     layers = 96,
-    heads = 96
+    heads = 96,
+    ffn_type = 'gelu',
+    norm_type = 'layernorm',
+    position_type = 'learned',
+    qkv_fused = True,
 )
 
 Llama2_70B = dense_model(

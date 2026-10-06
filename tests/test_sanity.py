@@ -1,9 +1,11 @@
 """Sanity tests for the prefill cost model. Pure stdlib unittest (+ PyYAML)."""
 
+import csv
 import os
 import sys
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -11,6 +13,7 @@ from hpca27 import evaluate, models                                  # noqa: E40
 from hpca27.blocks import LayerCost                                  # noqa: E402
 from hpca27.hardware import load_systems                             # noqa: E402
 from hpca27.ops import GPU, GemmOp, eval_gemm                        # noqa: E402
+from hpca27.op_flops import per_chip_flops                           # noqa: E402
 from hpca27.overlap import (OverlapProfile, attention_overlap,       # noqa: E402
                             gemm_collective_overlap)
 from hpca27.overlap_calibration import (                            # noqa: E402
@@ -212,12 +215,108 @@ class TestWorkload(unittest.TestCase):
         b = make_batch('code', 16, 'mean')
         self.assertEqual(b.total_tokens, 16 * 2048)
         self.assertEqual(b.attn_pair_sum, 16 * 2048 ** 2)
+        self.assertEqual(b.causal_pair_sum, 16 * 2048 * 2049 // 2)
 
     def test_sample_mode_is_reproducible_and_variable(self):
         a = make_batch('conv', 32, 'sample', seed=7)
         b = make_batch('conv', 32, 'sample', seed=7)
         self.assertEqual(a.seqs, b.seqs)
         self.assertGreater(len(set(a.seqs)), 1)
+
+
+class TestDenseOperatorAlignment(unittest.TestCase):
+    """Dense logical FLOPs are locked to Dense_Model_Operator_Alignment."""
+
+    MODEL_NAMES = {
+        'Llama2_7B': 'Llama 2 7B',
+        'GPT3_76B': 'GPT-like 76.1B',
+        'GPT3_175B': 'GPT-3 175B',
+    }
+    DATASETS = {'conv': 'Conversation', 'code': 'Code'}
+    OPERATOR_COLUMNS = {
+        'Token + position embedding add': 'embedding_add_flops',
+        'Attention RMSNorm': 'attention_norm_flops',
+        'Attention LayerNorm': 'attention_norm_flops',
+        'Fused QKV projection': 'qkv_proj_flops',
+        'Query projection': 'q_proj_flops',
+        'Key projection': 'k_proj_flops',
+        'Value projection': 'v_proj_flops',
+        'Q/K RoPE': 'rope_flops',
+        'QxK^T': 'qk_flops',
+        'Scale + causal softmax': 'softmax_flops',
+        'Attention probability x V (SxV/PV)': 'sv_flops',
+        'Attention output projection': 'o_proj_flops',
+        'Attention residual add': 'attention_residual_flops',
+        'FFN RMSNorm': 'ffn_norm_flops',
+        'FFN LayerNorm': 'ffn_norm_flops',
+        'SwiGLU gate projection': 'ffn_gate_flops',
+        'SwiGLU up projection': 'ffn_up_flops',
+        'FFN up projection': 'ffn_up_flops',
+        'SiLU + element-wise multiply': 'ffn_activation_flops',
+        'GELU': 'ffn_activation_flops',
+        'SwiGLU down projection': 'ffn_down_flops',
+        'FFN down projection': 'ffn_down_flops',
+        'FFN residual add': 'ffn_residual_flops',
+        'Final RMSNorm': 'final_norm_flops',
+        'Final LayerNorm': 'final_norm_flops',
+        'LM head (last token/sequence)': 'lm_head_flops',
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'Dense_Model_Operator_Alignment',
+            'dense_operator_compute_b16.csv')
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            cls.alignment_rows = list(csv.DictReader(f))
+
+    @staticmethod
+    def _logical_counts(model_name: str, dataset: str,
+                        batch_size: int) -> dict[str, float]:
+        model = models.get_model(model_name)
+        batch = make_batch(dataset, batch_size, 'mean')
+        result = SimpleNamespace(plan=ParallelPlan(tp=1, dp=1, pp=1))
+        return per_chip_flops(model, batch, result)
+
+    def test_b16_full_model_totals_match_reference_exactly(self):
+        for registry_name, alignment_name in self.MODEL_NAMES.items():
+            for dataset, alignment_dataset in self.DATASETS.items():
+                with self.subTest(model=registry_name, dataset=dataset):
+                    rows = [
+                        row for row in self.alignment_rows
+                        if row['model'] == alignment_name
+                        and row['dataset'] == alignment_dataset]
+                    actual = self._logical_counts(registry_name, dataset, 16)
+                    for row in rows:
+                        column = self.OPERATOR_COLUMNS[row['operator']]
+                        with self.subTest(operator=row['operator']):
+                            self.assertEqual(round(actual[column]),
+                                             int(row['total_ops']))
+                    self.assertEqual(round(actual['total_flops']),
+                                     sum(int(row['total_ops']) for row in rows))
+
+    def test_b128_is_linear_extension_of_b16(self):
+        for model_name in self.MODEL_NAMES:
+            for dataset in self.DATASETS:
+                with self.subTest(model=model_name, dataset=dataset):
+                    b16 = self._logical_counts(
+                        model_name, dataset, 16)['total_flops']
+                    b128 = self._logical_counts(
+                        model_name, dataset, 128)['total_flops']
+                    self.assertEqual(round(b128), round(8 * b16))
+
+    def test_gpt_and_llama_architectures_are_distinct(self):
+        llama = models.get_model('Llama2_7B')
+        gpt = models.get_model('GPT3_76B')
+        self.assertEqual(llama.ffn_type, 'swiglu')
+        self.assertEqual(llama.norm_type, 'rmsnorm')
+        self.assertFalse(llama.qkv_fused)
+        self.assertEqual(gpt.ffn_type, 'gelu')
+        self.assertEqual(gpt.norm_type, 'layernorm')
+        self.assertTrue(gpt.qkv_fused)
+        self.assertEqual(gpt.dense_ffn_params_per_layer,
+                         2 * gpt.hidden * gpt.inter)
 
 
 class TestStrategy(unittest.TestCase):

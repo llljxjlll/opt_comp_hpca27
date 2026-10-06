@@ -8,7 +8,7 @@ Two sequence-length modes:
 
 A prefill batch is fully characterised for the cost model by two aggregates:
     total_tokens   = sum(S_i)     -> drives every projection / FFN GEMM (the m)
-    attn_pair_sum  = sum(S_i^2)   -> drives QK^T and SV, which are quadratic
+    causal_pair_sum = sum(S_i*(S_i+1)/2) -> exact causal QK^T / SV work
 
 so variable-length batches are handled exactly, and 'mean' reduces to the old
 single-length behaviour.
@@ -74,9 +74,13 @@ class PrefillBatch:
 
     @property
     def attn_pair_sum(self) -> int:
-        """sum(S_i^2) -- the un-masked QK^T / SV work; causal halving is applied
-        at the op level via GemmOp.flop_scale."""
+        """Legacy full-square attention pairs, retained for diagnostics."""
         return sum(s * s for s in self.seqs)
+
+    @property
+    def causal_pair_sum(self) -> int:
+        """Exact number of valid entries in all causal attention matrices."""
+        return sum(s * (s + 1) // 2 for s in self.seqs)
 
     @property
     def mean_seq(self) -> float:

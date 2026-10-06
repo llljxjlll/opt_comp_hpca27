@@ -1,9 +1,15 @@
-"""Dense-model prefill (LLaMA2 7B, LLaMA2 70B).
+"""Dense-model prefill aligned to the model-specific logical operator graph.
 
 Per layer, per rank:
 
-    q/k/v_proj -> QK^T -> softmax*V -> o_proj -> [TP all-reduce]
-    ffn_up (gate+up fused) -> ffn_down -> [TP all-reduce]
+    norm -> QKV projection -> [RoPE] -> QK^T -> softmax -> probability*V
+         -> o_proj -> [TP all-reduce] -> residual
+    norm -> SwiGLU(gate/up) or GELU(up) -> activation -> ffn_down
+         -> [TP all-reduce] -> residual
+
+GPT uses fused QKV plus a two-matrix GELU FFN; Llama uses separate Q/K/V plus
+three-matrix SwiGLU.  Embedding-add (GPT), final norm, and last-token LM head
+are charged once per prefill batch.
 
 Pipeline parallelism, when used, splits the layers across pp stages and the
 requests of a dp group into `n_microbatches`; the makespan of a pp-stage
@@ -15,7 +21,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .blocks import LayerCost, PrefillResult, attention_block, dense_ffn_block
+from .blocks import (LayerCost, PrefillResult, attention_block,
+                     dense_ffn_block, dense_once_cost)
 from .hardware import SystemSpec, dtype_bytes
 from .models import ModelView
 from .strategy import ParallelPlan
@@ -26,9 +33,12 @@ def layer_cost(model: ModelView, system: SystemSpec, plan: ParallelPlan,
                tokens: int, pair_sum: float,
                roofline_mode: str = 'max') -> LayerCost:
     """One transformer layer on one rank."""
-    cost = attention_block(model, system, plan.tp, tokens, pair_sum, roofline_mode)
+    cost = attention_block(
+        model, system, plan.tp, tokens, pair_sum, roofline_mode,
+        exact_causal=True, include_dense_vector_ops=True)
     cost = cost + dense_ffn_block(model, system, plan.tp, tokens,
-                                  roofline_mode=roofline_mode)
+                                  roofline_mode=roofline_mode,
+                                  include_dense_vector_ops=True)
     return cost
 
 
@@ -43,9 +53,9 @@ def run(model: ModelView, system: SystemSpec, batch: PrefillBatch,
     n_mb = plan.n_microbatches if plan.pp > 1 else 1
     groups = plan.dp * n_mb
     tokens_mb = batch.total_tokens / groups
-    # sum(S_i^2) is additive over requests, so an even split of the requests
-    # splits it in the same proportion
-    pairs_mb = batch.attn_pair_sum / groups
+    # Exact causal pairs are additive over requests, so an even request split
+    # divides them by the same number of groups.
+    pairs_mb = batch.causal_pair_sum / groups
     if batch.seq_mode == 'sample' and groups > 1:
         notes.append('variable-length batch split evenly across dp/microbatches')
 
@@ -59,6 +69,11 @@ def run(model: ModelView, system: SystemSpec, batch: PrefillBatch,
 
     work = stage.scaled(n_mb)
     bubble_ns = (plan.pp - 1) * stage.t_ns
+    once = dense_once_cost(
+        model, system, plan.tp,
+        int(batch.total_tokens / plan.dp), batch.batch_size // plan.dp,
+        roofline_mode)
+    work = work + once
     ttft_ns = work.t_ns + bubble_ns
 
     bd = work.breakdown

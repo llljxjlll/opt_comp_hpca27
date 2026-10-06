@@ -27,7 +27,8 @@ from dataclasses import dataclass, field
 from .breakdown import Breakdown
 from .hardware import SystemSpec, dtype_bytes
 from .models import ModelView
-from .ops import ELECTRONIC, GPU, OPTICAL, GemmOp, OpResult, eval_gemm
+from .ops import (ELECTRONIC, GPU, OPTICAL, GemmOp, OpResult, VectorOp,
+                  eval_gemm, eval_vector)
 from .overlap import (CommOverlapStats, OverlapRecord, attention_overlap,
                       gemm_collective_overlap)
 from .overlap_calibration import overlap_profile
@@ -113,6 +114,12 @@ def charge_op(bd: Breakdown, res: OpResult) -> None:
     bd.hbm_total_ns += res.t_hbm_ns
 
 
+def vector_result(name: str, flops: float, system: SystemSpec) -> OpResult:
+    """Evaluate a logical nonlinear/vector op without inventing HBM traffic."""
+    domain = ELECTRONIC if system.is_hybrid else GPU
+    return eval_vector(VectorOp(name, flops, domain), system.chip)
+
+
 def add_gemm_collective_pair(cost: LayerCost, gemm: OpResult,
                              collective_ns: float, comm_bucket: str,
                              system: SystemSpec, tp: int,
@@ -181,12 +188,15 @@ def shard_attention(model: ModelView, tp: int) -> AttnShards:
 
 def attention_block(model: ModelView, system: SystemSpec, tp: int,
                     tokens: int, pair_sum: float,
-                    roofline_mode: str = 'max') -> LayerCost:
+                    roofline_mode: str = 'max', *,
+                    exact_causal: bool = False,
+                    include_dense_vector_ops: bool = False) -> LayerCost:
     """Q/K/V projections, causal attention, and O_proj for one layer, one rank.
 
-    `tokens` = number of tokens this rank's attention sees, `pair_sum` =
-    sum(S_i^2) over the corresponding requests.  The TP all-reduce after O_proj
-    is added by the caller so dense and MoE can order it differently.
+    `tokens` is the number of tokens this rank's attention sees.  Dense models
+    pass exact causal pairs with ``exact_causal=True``; the legacy full-square
+    input remains available to the MoE path, which is outside the dense-model
+    alignment scope.  The TP all-reduce after O_proj is added here.
     """
     chip = system.chip
     sh = shard_attention(model, tp)
@@ -200,41 +210,76 @@ def attention_block(model: ModelView, system: SystemSpec, tp: int,
 
     H = model.hidden
 
-    q = GemmOp('q_proj', tokens, H, sh.q_dim_local, gemm_domain, prec)
-    k = GemmOp('k_proj', tokens, H, sh.kv_dim_local, gemm_domain, prec)
-    v = GemmOp('v_proj', tokens, H, sh.kv_dim_local, gemm_domain, prec)
+    if model.qkv_fused:
+        projections = [GemmOp(
+            'qkv_proj', tokens, H,
+            sh.q_dim_local + 2 * sh.kv_dim_local, gemm_domain, prec)]
+    else:
+        projections = [
+            GemmOp('q_proj', tokens, H, sh.q_dim_local, gemm_domain, prec),
+            GemmOp('k_proj', tokens, H, sh.kv_dim_local, gemm_domain, prec),
+            GemmOp('v_proj', tokens, H, sh.kv_dim_local, gemm_domain, prec),
+        ]
+
+    causal_scale = 1.0 if exact_causal else 0.5
+    valid_pairs = pair_sum if exact_causal else pair_sum * 0.5
 
     # 2*m*k*n = 2 * heads_local * head_dim * pair_sum = QK^T FLOPs; halved for
     # causal masking.  Flash-attention: read Q/K, keep S on chip.
     qk = GemmOp('qk', sh.heads_local, model.head_dim, int(pair_sum),
-                qk_domain, qk_prec, flop_scale=0.5,
+                qk_domain, qk_prec, flop_scale=causal_scale,
                 read_elems=tokens * (sh.q_dim_local + sh.kv_dim_local),
                 write_elems=0, kind='attn')
     sv = GemmOp('sv', sh.heads_local, model.head_dim, int(pair_sum),
-                gemm_domain, prec, flop_scale=0.5,
+                gemm_domain, prec, flop_scale=causal_scale,
                 read_elems=tokens * sh.kv_dim_local,
                 write_elems=tokens * sh.q_dim_local, kind='attn')
     o = GemmOp('o_proj', tokens, sh.q_dim_local, H, gemm_domain, prec)
 
-    r_q, r_k, r_v = (eval_gemm(x, chip, roofline_mode) for x in (q, k, v))
+    r_projections = [eval_gemm(x, chip, roofline_mode) for x in projections]
     r_qk = eval_gemm(qk, chip, roofline_mode)
     r_sv = eval_gemm(sv, chip, roofline_mode)
     r_o = eval_gemm(o, chip, roofline_mode)
 
     cost = LayerCost()
+    if include_dense_vector_ops:
+        # Useful-work accounting is TP-sharded so the aggregate across the TP
+        # group matches the full-model alignment trace.
+        cost.add_op(vector_result(
+            'attention_norm', model.norm_ops_per_element * tokens * H / tp,
+            system))
+
+    rope = None
+    if include_dense_vector_ops and model.position_type == 'rope':
+        rope = vector_result(
+            'rope', 3 * tokens * (sh.q_dim_local + sh.kv_dim_local), system)
+    softmax_factor = 10.0 if include_dense_vector_ops else 5.0
+    softmax_flops = softmax_factor * sh.heads_local * valid_pairs
+    softmax = vector_result('softmax', softmax_flops, system)
 
     if hybrid:
         # optical <-> electronic die traffic: Q/K over, the attention weight
         # matrix back for SV
         b = dtype_bytes(prec)
         to_elec = tokens * (sh.q_dim_local + sh.kv_dim_local) * b / chip.hb_b_per_ns
-        from_elec = sh.heads_local * pair_sum * 0.5 * b / chip.hb_b_per_ns
-        # softmax on the electronic die: ~5 ops per attention-weight element
-        softmax_flops = 5.0 * sh.heads_local * pair_sum * 0.5
-        t_elec = r_qk.t_compute_ns + softmax_flops / chip.electronic_flop_per_ns('attn')
+        from_elec = sh.heads_local * valid_pairs * b / chip.hb_b_per_ns
+        if include_dense_vector_ops:
+            t_softmax = softmax.t_compute_ns
+        else:
+            # Preserve the pre-alignment MoE assumption: five equivalent ops
+            # per causal element at the electronic attention rate.
+            t_softmax = softmax_flops / chip.electronic_flop_per_ns('attn')
+        t_elec = r_qk.t_compute_ns + t_softmax
+        if rope is not None:
+            t_elec += rope.t_compute_ns
+
+        if model.qkv_fused:
+            t_q, t_k, t_v = r_projections[0].t_ns, 0.0, 0.0
+        else:
+            t_q, t_k, t_v = (r.t_ns for r in r_projections)
 
         st = attention_overlap(
-            t_q=r_q.t_ns, t_k=r_k.t_ns, t_v=r_v.t_ns, t_sv=r_sv.t_ns,
+            t_q=t_q, t_k=t_k, t_v=t_v, t_sv=r_sv.t_ns,
             t_elec_qk=t_elec, t_to_elec=to_elec, t_from_elec=from_elec,
             mode=system.overlap_mode, n_chunks=system.overlap_chunks)
 
@@ -243,19 +288,28 @@ def attention_block(model: ModelView, system: SystemSpec, tp: int,
         # st.t_saved_ns = t_serial - t_total exactly, the breakdown sums to
         # t_total by construction -- and the reader still sees the full
         # electronic and die-to-die cost rather than only its exposed residue.
-        for r in (r_q, r_k, r_v, r_sv):
+        for r in (*r_projections, r_sv):
             charge_op(cost.breakdown, r)          # contributes t_optical
         cost.breakdown.compute_electronic_ns += t_elec
         cost.breakdown.opt_elec_transfer_ns += to_elec + from_elec
         cost.breakdown.opt_elec_overlap_saved_ns += st.t_saved_ns
         cost.t_ns += st.t_total_ns
     else:
-        for r in (r_q, r_k, r_v, r_qk, r_sv):
+        for r in r_projections:
             cost.add_op(r)
+        if rope is not None:
+            cost.add_op(rope)
+        cost.add_op(r_qk)
+        if include_dense_vector_ops:
+            cost.add_op(softmax)
+        cost.add_op(r_sv)
 
     add_gemm_collective_pair(
         cost, r_o, tp_allreduce(system, tp, tokens, model),
         'comm_tp_ns', system, tp)
+    if include_dense_vector_ops:
+        cost.add_op(vector_result('attention_residual', tokens * H / tp,
+                                  system))
     return cost
 
 
@@ -266,8 +320,9 @@ def attention_block(model: ModelView, system: SystemSpec, tp: int,
 def dense_ffn_block(model: ModelView, system: SystemSpec, tp: int, tokens: int,
                     inter_dim: int | None = None,
                     roofline_mode: str = 'max',
-                    collective_tokens: int | None = None) -> LayerCost:
-    """SwiGLU FFN including the down-projection's TP AllReduce."""
+                    collective_tokens: int | None = None, *,
+                    include_dense_vector_ops: bool = False) -> LayerCost:
+    """Model-specific dense FFN including the down-projection AllReduce."""
     inter = model.inter if inter_dim is None else inter_dim
     if inter % tp:
         raise ValueError(f'{model.name}: inter_dim {inter} not divisible by tp {tp}')
@@ -277,9 +332,38 @@ def dense_ffn_block(model: ModelView, system: SystemSpec, tp: int, tokens: int,
     H = model.hidden
 
     cost = LayerCost()
-    # gate_proj and up_proj fused into one GEMM
-    cost.add_op(eval_gemm(GemmOp('ffn_up', tokens, H, 2 * inter_local, domain, prec),
-                          system.chip, roofline_mode))
+    if include_dense_vector_ops:
+        cost.add_op(vector_result(
+            'ffn_norm', model.norm_ops_per_element * tokens * H / tp,
+            system))
+
+    if model.ffn_type == 'swiglu':
+        if include_dense_vector_ops:
+            # Dense alignment trace keeps gate and up as distinct GEMMs.
+            cost.add_op(eval_gemm(
+                GemmOp('ffn_gate', tokens, H, inter_local, domain, prec),
+                system.chip, roofline_mode))
+            cost.add_op(eval_gemm(
+                GemmOp('ffn_up', tokens, H, inter_local, domain, prec),
+                system.chip, roofline_mode))
+        else:
+            # Preserve the existing fused MoE/shared-expert execution path.
+            cost.add_op(eval_gemm(
+                GemmOp('ffn_up', tokens, H, 2 * inter_local, domain, prec),
+                system.chip, roofline_mode))
+    elif model.ffn_type == 'gelu':
+        cost.add_op(eval_gemm(
+            GemmOp('ffn_up', tokens, H, inter_local, domain, prec),
+            system.chip, roofline_mode))
+    else:
+        raise ValueError(f'{model.name}: unsupported FFN type {model.ffn_type!r}')
+
+    if include_dense_vector_ops:
+        # Both the alignment's GELU and SiLU+multiply conventions use eight
+        # equivalent vector ops per intermediate element.
+        cost.add_op(vector_result(
+            'ffn_activation', 8 * tokens * inter_local, system))
+
     down = eval_gemm(
         GemmOp('ffn_down', tokens, inter_local, H, domain, prec),
         system.chip, roofline_mode)
@@ -289,6 +373,28 @@ def dense_ffn_block(model: ModelView, system: SystemSpec, tp: int, tokens: int,
             tokens if collective_tokens is None else collective_tokens,
             model),
         'comm_tp_ns', system, tp)
+    if include_dense_vector_ops:
+        cost.add_op(vector_result('ffn_residual', tokens * H / tp, system))
+    return cost
+
+
+def dense_once_cost(model: ModelView, system: SystemSpec, tp: int,
+                    tokens: int, requests: int,
+                    roofline_mode: str = 'max') -> LayerCost:
+    """Embedding/final-norm/last-token LM-head work outside layer repeats."""
+    cost = LayerCost()
+    H = model.hidden
+    if model.position_type == 'learned':
+        cost.add_op(vector_result('embedding_add', tokens * H / tp, system))
+    cost.add_op(vector_result(
+        'final_norm', model.norm_ops_per_element * tokens * H / tp, system))
+
+    if model.vocab % tp:
+        raise ValueError(f'{model.name}: vocab {model.vocab} not divisible by tp {tp}')
+    domain = OPTICAL if system.is_hybrid else GPU
+    lm_head = GemmOp('lm_head', requests, H, model.vocab // tp,
+                     domain, system.gemm_precision)
+    cost.add_op(eval_gemm(lm_head, system.chip, roofline_mode))
     return cost
 
 

@@ -1,13 +1,17 @@
-"""Roofline evaluation of a single GEMM on one chip.
+"""Evaluation of logical compute operators on one chip.
 
-Every op in every workload graph is a GEMM.  Attention is expressed as two
-GEMMs (QK^T and softmax*V) with `flop_scale=0.5` for causal masking and with
-explicit HBM element counts, so there is no second code path for it.
+GEMMs use a compute/HBM roofline.  Dense-model nonlinear and vector operators
+use the alignment trace's equivalent-op counts and are compute-only because the
+reference intentionally does not define their memory traffic.  Causal attention
+can use an exact valid-pair count on the dense alignment path.
 
 `domain` selects which peak rate applies:
     'gpu'         -> chip.peak_tflops[precision]
     'optical'     -> chip.optical_tflops     (lightening optical die)
     'electronic'  -> chip.electronic_tflops  (lightening electronic die)
+
+Vector operators use the configured FP32 rate as the electrical/vector proxy;
+the hardware parameters themselves are not changed by workload alignment.
 """
 
 from __future__ import annotations
@@ -46,6 +50,22 @@ class GemmOp:
     @property
     def resolved_write_elems(self) -> float:
         return self.m * self.n if self.write_elems < 0 else self.write_elems
+
+
+@dataclass(frozen=True)
+class VectorOp:
+    """Compute-only equivalent-op model for nonlinear/vector operators.
+
+    Dense_Model_Operator_Alignment intentionally excludes memory traffic for
+    these operators.  Keep that boundary here: the operator contributes its
+    equivalent operations, while HBM traffic remains unchanged until a
+    separate traffic reference is available.
+    """
+
+    name: str
+    flops: float
+    domain: str
+    precision: str = 'fp32'
 
 
 @dataclass
@@ -97,6 +117,21 @@ def eval_gemm(op: GemmOp, chip: ChipSpec, roofline_mode: str = 'max') -> OpResul
                     m=op.m, k=op.k, n=op.n, precision=op.precision,
                     t_compute_ns=t_compute, t_hbm_ns=t_hbm, t_ns=t,
                     flops=op.flops, bytes_moved=nbytes)
+
+
+def eval_vector(op: VectorOp, chip: ChipSpec) -> OpResult:
+    """Time equivalent vector ops using the configured FP32/vector proxy.
+
+    The alignment reference maps these ops to the electrical/vector path.  The
+    existing per-chip FP32 rate is used without changing any hardware or MFU
+    configuration; memory traffic is deliberately not inferred.
+    """
+    rate = chip.rate_flop_per_ns(op.precision, 'vector')
+    t_compute = op.flops / rate if rate > 0 else 0.0
+    return OpResult(name=op.name, domain=op.domain,
+                    m=int(op.flops), k=0, n=0, precision=op.precision,
+                    t_compute_ns=t_compute, t_hbm_ns=0.0, t_ns=t_compute,
+                    flops=op.flops, bytes_moved=0.0)
 
 
 def eval_all(ops: list[GemmOp], chip: ChipSpec,

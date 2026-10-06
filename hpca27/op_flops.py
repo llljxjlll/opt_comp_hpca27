@@ -1,9 +1,11 @@
 """Per-chip operator FLOP accounting for a selected prefill plan.
 
 The counts use the same tensor geometry as the latency model.  They represent
-useful work executed by one active chip for the whole batch (all microbatches),
-excluding communication and PP bubble/idle time.  For MoE, the busiest EP rank
-is reported, including the configured routing imbalance.
+useful work assigned to one active chip for the whole batch (all microbatches),
+excluding communication and PP bubble/idle time.  Dense once-only ops are
+averaged across PP stages so multiplying by the plan world size recovers the
+exact full-model logical count.  For MoE, the busiest EP rank is reported,
+including the configured routing imbalance.
 """
 
 from __future__ import annotations
@@ -13,21 +15,53 @@ from .models import ModelView
 from .workload import PrefillBatch
 
 OP_COLUMNS = [
-    'q_proj_flops', 'k_proj_flops', 'v_proj_flops', 'qk_flops',
-    'softmax_flops', 'sv_flops', 'o_proj_flops',
-    'ffn_up_flops', 'ffn_down_flops', 'router_flops',
+    'embedding_add_flops',
+    'attention_norm_flops',
+    'qkv_proj_flops', 'q_proj_flops', 'k_proj_flops', 'v_proj_flops',
+    'rope_flops', 'qk_flops', 'softmax_flops', 'sv_flops',
+    'o_proj_flops', 'attention_residual_flops',
+    'ffn_norm_flops', 'ffn_gate_flops', 'ffn_up_flops',
+    'ffn_activation_flops', 'ffn_down_flops', 'ffn_residual_flops',
+    'final_norm_flops', 'lm_head_flops',
+    'router_flops',
     'moe_up_flops', 'moe_down_flops',
     'shared_ffn_up_flops', 'shared_ffn_down_flops',
 ]
 
 
-def _attention(model: ModelView, tp: int, tokens: float,
-               pair_sum: float) -> dict[str, float]:
+def _dense_attention(model: ModelView, tp: int, tokens: float,
+                     causal_pairs: float) -> dict[str, float]:
     sh = shard_attention(model, tp)
     h = model.hidden
-    # QK/SV use causal masking, hence one rather than two FLOPs per
-    # head-dimension/prompt-pair product. Softmax follows the timing model's
-    # estimate of five operations per causal attention element.
+    out = {
+        'attention_norm_flops': (
+            model.norm_ops_per_element * tokens * h / tp),
+        'rope_flops': 0.0,
+        'qk_flops': 2 * sh.heads_local * model.head_dim * causal_pairs,
+        'softmax_flops': 10 * sh.heads_local * causal_pairs,
+        'sv_flops': 2 * sh.heads_local * model.head_dim * causal_pairs,
+        'o_proj_flops': 2 * tokens * sh.q_dim_local * h,
+        'attention_residual_flops': tokens * h / tp,
+    }
+    if model.qkv_fused:
+        out['qkv_proj_flops'] = (
+            2 * tokens * h * (sh.q_dim_local + 2 * sh.kv_dim_local))
+    else:
+        out.update({
+            'q_proj_flops': 2 * tokens * h * sh.q_dim_local,
+            'k_proj_flops': 2 * tokens * h * sh.kv_dim_local,
+            'v_proj_flops': 2 * tokens * h * sh.kv_dim_local,
+        })
+    if model.position_type == 'rope':
+        out['rope_flops'] = 3 * tokens * (sh.q_dim_local + sh.kv_dim_local)
+    return out
+
+
+def _legacy_attention(model: ModelView, tp: int, tokens: float,
+                      pair_sum: float) -> dict[str, float]:
+    """Pre-existing MoE accounting, outside the dense alignment scope."""
+    sh = shard_attention(model, tp)
+    h = model.hidden
     return {
         'q_proj_flops': 2 * tokens * h * sh.q_dim_local,
         'k_proj_flops': 2 * tokens * h * sh.kv_dim_local,
@@ -44,6 +78,39 @@ def _ffn(tokens: float, hidden: int, inter_local: float,
     return {
         f'{prefix}_up_flops': 4 * tokens * hidden * inter_local,
         f'{prefix}_down_flops': 2 * tokens * inter_local * hidden,
+    }
+
+
+def _dense_ffn(model: ModelView, tp: int,
+               tokens: float) -> dict[str, float]:
+    h = model.hidden
+    inter_local = model.inter / tp
+    out = {
+        'ffn_norm_flops': model.norm_ops_per_element * tokens * h / tp,
+        'ffn_gate_flops': 0.0,
+        'ffn_up_flops': 2 * tokens * h * inter_local,
+        'ffn_activation_flops': 8 * tokens * inter_local,
+        'ffn_down_flops': 2 * tokens * inter_local * h,
+        'ffn_residual_flops': tokens * h / tp,
+    }
+    if model.ffn_type == 'swiglu':
+        out['ffn_gate_flops'] = 2 * tokens * h * inter_local
+    elif model.ffn_type != 'gelu':
+        raise ValueError(f'{model.name}: unsupported FFN type {model.ffn_type!r}')
+    return out
+
+
+def _dense_once(model: ModelView, tp: int, pp: int,
+                tokens: float, requests: float) -> dict[str, float]:
+    """Average useful once-only work per chip across PP stages."""
+    h_local = model.hidden / tp
+    return {
+        'embedding_add_flops': (
+            tokens * h_local / pp if model.position_type == 'learned' else 0.0),
+        'final_norm_flops': (
+            model.norm_ops_per_element * tokens * h_local / pp),
+        'lm_head_flops': (
+            2 * requests * model.hidden * (model.vocab / tp) / pp),
     }
 
 
@@ -65,16 +132,21 @@ def per_chip_flops(model: ModelView, batch: PrefillBatch, result: PrefillResult,
 
     if not model.is_moe:
         layers = model.layers / plan.pp
-        _add_scaled(out, _attention(model, plan.tp, tokens_rank, pairs_rank),
+        causal_rank = batch.causal_pair_sum / plan.dp
+        _add_scaled(out, _dense_attention(
+            model, plan.tp, tokens_rank, causal_rank),
                     layers)
-        _add_scaled(out, _ffn(tokens_rank, model.hidden,
-                              model.inter / plan.tp), layers)
+        _add_scaled(out, _dense_ffn(model, plan.tp, tokens_rank), layers)
+        _add_scaled(out, _dense_once(
+            model, plan.tp, plan.pp, tokens_rank,
+            batch.batch_size / plan.dp), 1.0)
     else:
         sparse_layers = model.sparse_layers / plan.pp
         dense_layers = model.dense_layers / plan.pp
 
         if sparse_layers:
-            _add_scaled(out, _attention(model, plan.tp, tokens_rank, pairs_rank),
+            _add_scaled(out, _legacy_attention(
+                model, plan.tp, tokens_rank, pairs_rank),
                         sparse_layers)
             out['router_flops'] += (
                 2 * tokens_rank * model.hidden * model.routed_experts
@@ -101,7 +173,8 @@ def per_chip_flops(model: ModelView, batch: PrefillBatch, result: PrefillResult,
                     sparse_layers)
 
         if dense_layers:
-            _add_scaled(out, _attention(model, plan.tp, tokens_rank, pairs_rank),
+            _add_scaled(out, _legacy_attention(
+                model, plan.tp, tokens_rank, pairs_rank),
                         dense_layers)
             _add_scaled(out, _ffn(tokens_rank, model.hidden,
                                   model.inter / plan.tp), dense_layers)

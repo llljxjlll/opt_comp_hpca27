@@ -33,6 +33,10 @@ class ModelView:
     kv_heads: int
     head_dim: int
     vocab: int
+    ffn_type: str = 'swiglu'
+    norm_type: str = 'rmsnorm'
+    position_type: str = 'rope'
+    qkv_fused: bool = False
     # MoE
     is_moe: bool = False
     moe_inter: int = 0
@@ -63,7 +67,12 @@ class ModelView:
 
     @property
     def dense_ffn_params_per_layer(self) -> int:
-        return 3 * self.hidden * self.inter       # gate, up, down
+        matrices = 3 if self.ffn_type == 'swiglu' else 2
+        return matrices * self.hidden * self.inter
+
+    @property
+    def norm_ops_per_element(self) -> int:
+        return 6 if self.norm_type == 'rmsnorm' else 8
 
     @property
     def moe_ffn_params_per_layer(self) -> int:
@@ -89,7 +98,7 @@ class ModelView:
         kind = 'MoE' if self.is_moe else 'dense'
         return (f'{self.name} ({kind}): H={self.hidden} I={self.inter} '
                 f'L={self.layers} heads={self.heads}/{self.kv_heads} '
-                f'hd={self.head_dim}'
+                f'hd={self.head_dim} ffn={self.ffn_type} norm={self.norm_type}'
                 + (f' experts={self.routed_experts}+{self.shared_experts} '
                    f'top{self.topk} moe_inter={self.moe_inter}'
                    if self.is_moe else ''))
@@ -118,6 +127,8 @@ def view(model, name: str | None = None) -> ModelView:
             hidden=model.hidden_dim, inter=model.inter_dim,
             layers=model.layers, heads=heads, kv_heads=kv_heads,
             head_dim=head_dim, vocab=vocab,
+            ffn_type='swiglu', norm_type='rmsnorm',
+            position_type='rope', qkv_fused=False,
             is_moe=True, moe_inter=model.moe_inter_dim,
             routed_experts=model.routed_experts,
             shared_experts=model.shared_experts,
@@ -128,7 +139,12 @@ def view(model, name: str | None = None) -> ModelView:
         name=name or model.model_name,
         hidden=model.hidden_dim, inter=model.inter_dim,
         layers=model.layers, heads=heads, kv_heads=kv_heads,
-        head_dim=head_dim, vocab=vocab, dense_layers=model.layers)
+        head_dim=head_dim, vocab=vocab,
+        ffn_type=getattr(model, 'ffn_type', 'swiglu'),
+        norm_type=getattr(model, 'norm_type', 'rmsnorm'),
+        position_type=getattr(model, 'position_type', 'rope'),
+        qkv_fused=getattr(model, 'qkv_fused', False),
+        dense_layers=model.layers)
 
 
 def get_model(name: str) -> ModelView:
