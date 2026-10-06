@@ -1,0 +1,56 @@
+# Sweep matrix for the HPCA'27 distributed prefill experiment.
+# Every field can be overridden on the command line; see run_experiment.py --help.
+
+systems:
+  - dgx_h100_2x8
+  - dgx_b200_1x8
+  - wafer_b200_8
+  - wafer_lightening_16
+
+models:
+  - Llama2_7B
+  - Llama2_70B
+  - Qwen3_30B_A3B
+  - GPT3_76B
+  - GPT3_175B
+  - Deepseek_V2_236B
+
+batch_sizes: [16, 128]
+
+datasets: [code, conv]
+
+# mean   -> every request is the trace's mean input length (code 2048, conv 1155)
+# sample -> draw batch_size real input lengths from the trace (seed below)
+seq_modes: [mean]
+sample_seed: 0
+
+cost_model:
+  # how a GEMM's compute and HBM time combine: max (overlapped) or sum
+  roofline_mode: max
+  # MoE routing is not uniform; the busiest expert-parallel rank sets the pace
+  load_imbalance: 0.1
+  # TP o_proj/ffn_down GEMM + AllReduce overlap.  Off preserves the original
+  # serial model.  On selects the paper-calibrated scenario below.
+  gemm_collective_overlap: 'off'     # off | on (quoted for YAML 1.1)
+  overlap_scenario: conservative     # conservative | optimistic | ideal
+
+strategy:
+  # Dense models use DP=2 at batch 16 and DP=1 at batch 128, then search TP/PP.
+  # MoE searches DP/TP/PP with expert parallelism mandatory: DP is vLLM
+  # DP-attention and EP=TP*DP. Per-chip HBM capacity prunes plans.
+  # null -> derived from the topology (pp is for crossing slow links: 2 on the
+  # two-node DGX H100, 1 on a flat NVLink domain or a wafer mesh)
+  max_pp: null
+  # pin a plan instead of searching, keyed by "<model>/<system>", e.g.
+  # plan_override:
+  #   Llama2_70B/dgx_h100_2x8: {tp: 8, dp: 1, pp: 2}
+  plan_override: {}
+
+output:
+  dir: output
+  results_csv: prefill_results.csv       # one row per (workload case, config)
+  plan_search_csv: plan_search.csv       # every parallel plan considered
+  op_comp_breakdown_csv: op_comp_breakdown.csv  # per-chip FLOPs of selected plans
+  overlap_detail_csv: overlap_detail.csv  # one row per fused operator archetype
+  summary_table: summary_table.txt       # grouped breakdown table, fixed width
+  summary_table_md: summary_table.md     # same content as Markdown

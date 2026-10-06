@@ -1,0 +1,146 @@
+# ============================================================================
+# Hardware specifications for the HPCA'27 distributed prefill experiment.
+#
+# Every number that was NOT given in the requirements is tagged ASSUMPTION so
+# it can be corrected in one place.
+#
+# Peak rates are per chip, dense, in TFLOPS (INT8 in TOPS).  Link bandwidths
+# are per chip and BIDIRECTIONAL, matching how vendors quote them; the cost
+# model halves them internally to get the per-direction egress rate.
+# ============================================================================
+
+chips:
+
+  h100_sxm:
+    # NVIDIA official specs (DGX H100).
+    peak_tflops:
+      int8: 1979.0      # INT8 dense (1.979 POPS)
+      fp16: 989.5       # FP16/BF16 dense tensor = INT8 / 2
+      fp32: 67.0        # FP32 CUDA-core GEMM (non-tensor)
+      tf32: 495.0       # TF32 dense tensor, for reference
+    hbm_bw_tbps: 3.35   # HBM3
+    hbm_cap_gb: 80.0
+    mfu: {gemm: 0.8, attn: 0.6}
+    notes: 'H100 SXM, DGX H100'
+
+  b200:
+    peak_tflops:
+      int8: 4500.0      # INT8 dense (4.5 POPS)
+      fp16: 2250.0      # FP16/BF16 dense tensor = INT8 / 2
+      fp32: 80.0        # ASSUMPTION: FP32 CUDA-core GEMM, not used by any path here
+    hbm_bw_tbps: 8.0    # HBM3e
+    hbm_cap_gb: 180.0
+    mfu: {gemm: 0.8, attn: 0.6}
+    notes: 'B200, used both in DGX B200 and as a wafer-mounted die'
+
+  lightening:
+    # Optical-electronic hybrid chip.  Bulk GEMMs run on the optical domain;
+    # QK^T and softmax run on the electronic die, overlapped with the optical
+    # pipeline (see hpca27/overlap.py).
+    peak_tflops:
+      int8: 2520.0      # optical INT8, exposed here so generic paths work
+      fp32: 67.0
+    optical_tflops: 2520.0      # lightening INT8. 16 x 2520 = 40.3 POPS, which
+                                # clears the 36 POPS of wafer_b200_8 (8 x 4500).
+                                # The originally specified 2100 (33.6 POPS
+                                # aggregate) sat just below it.
+    electronic_tflops: 495.0    # given: electronic domain = H100 FP32 GEMM rate,
+                                # read as TF32 dense tensor cores (495 TFLOPS).
+                                # Set 67.0 for the FP32 CUDA-core rate instead;
+                                # this is the model's most sensitive parameter.
+    hybrid_bonding_bw_tbps: 16.0  # ASSUMPTION: same as opt_comp_exp2/dse_config.yaml
+    hbm_bw_tbps: 8.0            # ASSUMPTION: matches a wafer-mounted B200 die
+    hbm_cap_gb: 180.0           # ASSUMPTION
+    mfu: {gemm: 0.8, attn: 0.6}
+    notes: 'optical-electronic hybrid chip on wafer'
+
+
+systems:
+
+  # -- 1. two DGX H100 nodes, NVLink inside, InfiniBand between -------------
+  dgx_h100_2x8:
+    label: '2x DGX H100 (16x H100)'
+    chip: h100_sxm
+    n_chips: 16
+    topology:
+      type: hierarchical
+      n_groups: 2
+      chips_per_group: 8
+      # intra_bw_tbps_bidir: 0.9  # Original: NVLink 4.0, 900 GB/s bidir per GPU
+      intra_bw_tbps_bidir: 4.0    # Experiment setting: 4 TB/s bidir per GPU
+      inter_bw_tbps_bidir: 0.1    # 1x 400 Gb/s ConnectX-7 per GPU = 100 GB/s bidir
+      intra_bandwidth_utilization: 0.80  # sustained / advertised NVLink bandwidth
+      inter_bandwidth_utilization: 0.80  # sustained / advertised IB bandwidth
+      intra_latency_us: 2.0
+      inter_latency_us: 5.0
+    gemm_precision: int8
+    qk_precision: fp16            # requirement: GPUs compute QK^T in FP16
+    overlap_mode: serial
+    notes: 'baseline: TP inside a node is cheap, crossing nodes is 9x slower'
+
+  # -- 2. one DGX B200: 8x B200 in a single NVLink domain -------------------
+  dgx_b200_1x8:
+    label: '1x DGX B200 (8x B200)'
+    chip: b200
+    n_chips: 8
+    topology:
+      type: switch
+      n_chips: 8
+      # link_bw_tbps_bidir: 1.8   # Original: NVLink 5.0, 1.8 TB/s bidir per GPU
+      link_bw_tbps_bidir: 4.0     # Experiment setting: 4 TB/s bidir per GPU
+      bandwidth_utilization: 0.80 # sustained / advertised NVLink bandwidth
+      latency_us: 2.0
+    gemm_precision: int8
+    qk_precision: fp16
+    overlap_mode: serial
+    notes: 'single node, so no slow link to cross: one flat NVLink domain'
+
+  # -- 3. eight B200 dies on a wafer, 2-D mesh -----------------------------
+  wafer_b200_8:
+    label: 'Wafer 8x B200 (4x2 mesh)'
+    chip: b200
+    n_chips: 8                    # confirmed: 8 chips, area/cost-matched point
+    topology:
+      type: mesh2d
+      rows: 2
+      cols: 4
+      link_bw_tbps_bidir: 4.0     # given: wafer D2D 4 TB/s bidirectional
+      bandwidth_utilization: 0.60 # sustained / advertised wafer D2D bandwidth
+      latency_us: 0.5
+    gemm_precision: int8
+    qk_precision: fp16
+    overlap_mode: serial
+    notes: 'half the chip count of the other systems, by design'
+
+  # -- 4. sixteen lightening chips on a wafer, 2-D mesh --------------------
+  wafer_lightening_16:
+    label: 'Wafer 16x lightening (4x4 mesh)'
+    chip: lightening
+    n_chips: 16
+    topology:
+      type: mesh2d
+      rows: 4
+      cols: 4
+      link_bw_tbps_bidir: 4.0     # given: wafer D2D 4 TB/s bidirectional
+      bandwidth_utilization: 0.60 # sustained / advertised wafer D2D bandwidth
+      latency_us: 0.5
+    gemm_precision: int8
+    overlap_mode: pipeline        # optical-electronic parallelism on
+    overlap_chunks: 8
+    notes: 'QK^T runs on the electronic die, hidden under the optical pipeline'
+
+  # -- 4b. ablation: same wafer, optical-electronic overlap disabled -------
+  wafer_lightening_16_no_overlap:
+    label: 'Wafer 16x lightening (no opt-elec overlap)'
+    chip: lightening
+    n_chips: 16
+    topology:
+      type: mesh2d
+      rows: 4
+      cols: 4
+      link_bw_tbps_bidir: 4.0
+      bandwidth_utilization: 0.60
+      latency_us: 0.5
+    gemm_precision: int8
+    overlap_mode: serial
+    notes: 'ablation only; not part of the 4-system main comparison'

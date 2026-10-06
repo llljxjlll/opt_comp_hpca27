@@ -1,0 +1,78 @@
+# Published calibration points and explicit extrapolation assumptions for
+# GEMM-collective overlap.  Throughputs are the rounded labels transcribed in
+# overlap_ref/ParallelKittens_论文详细总结.docx.
+
+defaults:
+  effective_chunks: 8
+  gemm_slowdown: 1.0
+  collective_factor: 1.0
+  tile_overhead_ns: 0.0
+
+paper:
+  # 8x H100, BF16, local GEMM (M,N,K)=(L,L,L/8).
+  h100_gemm_ar:
+    - {l: 2048,  serial_tflops: 20,  fused_tflops: 29}
+    - {l: 4096,  serial_tflops: 73,  fused_tflops: 107}
+    - {l: 8192,  serial_tflops: 179, fused_tflops: 250}
+    - {l: 16384, serial_tflops: 310, fused_tflops: 476}
+    - {l: 32768, serial_tflops: 451, fused_tflops: 624}
+
+  # 8x H100, BF16 GEMM+ReduceScatter, same local shape family.
+  h100_gemm_rs:
+    - {l: 2048,  serial_tflops: 33,  fused_tflops: 52}
+    - {l: 4096,  serial_tflops: 114, fused_tflops: 140}
+    - {l: 8192,  serial_tflops: 239, fused_tflops: 310}
+    - {l: 16384, serial_tflops: 389, fused_tflops: 575}
+    - {l: 32768, serial_tflops: 510, fused_tflops: 744}
+
+  # 8x B200, BF16 GEMM+ReduceScatter.  The paper does not publish B200
+  # GEMM+AllReduce performance; that curve is inferred with H100 AR/RS ratios.
+  b200_gemm_rs:
+    - {l: 2048,  serial_tflops: 24,  fused_tflops: 31}
+    - {l: 4096,  serial_tflops: 137, fused_tflops: 223}
+    - {l: 8192,  serial_tflops: 424, fused_tflops: 578}
+    - {l: 16384, serial_tflops: 729, fused_tflops: 1101}
+    - {l: 32768, serial_tflops: 960, fused_tflops: 1409}
+
+systems:
+  dgx_h100_2x8:
+    method: h100_ar_direct
+    conservative_transfer: 0.75
+    optimistic_transfer: 1.0
+
+  dgx_b200_1x8:
+    method: b200_ar_from_rs
+    conservative_transfer: 0.75
+    optimistic_transfer: 1.0
+
+  wafer_b200_8:
+    method: wafer_b200_from_b200_ar
+    mesh_transfer_conservative: 0.5
+    mesh_transfer_optimistic: 1.0
+    mesh_tile_sync_ns: 0.0       # unknown: sweep this for sensitivity studies
+
+  wafer_lightening_16:
+    method: lightening_from_wafer_b200
+    mesh_transfer_conservative: 0.5
+    mesh_transfer_optimistic: 1.0
+    optical_tile_factor_conservative: 0.5
+    optical_tile_factor_optimistic: 1.0
+    mesh_tile_sync_ns: 0.0       # unknown: zero is an optimistic control bound
+    optical_tile_publish_ns: 0.0
+    hbm_contention_factor: 1.0
+    interface_transfer_enabled: false
+    interface_bandwidth_tbps: 16.0
+
+  # Same communication-overlap assumptions; only the legacy optical/electronic
+  # attention overlap differs from wafer_lightening_16.
+  wafer_lightening_16_no_overlap:
+    method: lightening_from_wafer_b200
+    mesh_transfer_conservative: 0.5
+    mesh_transfer_optimistic: 1.0
+    optical_tile_factor_conservative: 0.5
+    optical_tile_factor_optimistic: 1.0
+    mesh_tile_sync_ns: 0.0
+    optical_tile_publish_ns: 0.0
+    hbm_contention_factor: 1.0
+    interface_transfer_enabled: false
+    interface_bandwidth_tbps: 16.0
