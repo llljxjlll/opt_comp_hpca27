@@ -319,6 +319,101 @@ class TestDenseOperatorAlignment(unittest.TestCase):
                          2 * gpt.hidden * gpt.inter)
 
 
+class TestMoEOperatorAlignment(unittest.TestCase):
+    """DeepSeek MHA-40 logical ops are locked to the MoE reference package."""
+
+    DATASETS = {'conv': 'Conversation', 'code': 'Code'}
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'MoE_Model_Operator_Alignment',
+            'moe_operator_compute_b16_ds_mha40.csv')
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            cls.alignment_rows = list(csv.DictReader(f))
+
+    @staticmethod
+    def _logical_counts(dataset: str, batch_size: int) -> dict[str, float]:
+        model = models.get_model('Deepseek_V2_236B')
+        batch = make_batch(dataset, batch_size, 'mean')
+        result = SimpleNamespace(plan=ParallelPlan(tp=1, dp=1, pp=1))
+        return per_chip_flops(model, batch, result)
+
+    @staticmethod
+    def _actual_by_reference_operator(actual: dict[str, float]) -> dict[str, float]:
+        return {
+            'Attention RMSNorm': actual['attention_norm_flops'],
+            'Fused QKV projection (MHA-40)': actual['qkv_proj_flops'],
+            'Q/K RoPE (MHA-40)': actual['rope_flops'],
+            'Q×Kᵀ (40-head MHA)': actual['qk_flops'],
+            'Scale + causal softmax': actual['softmax_flops'],
+            'Attention probability × V': actual['sv_flops'],
+            'Attention output projection': actual['o_proj_flops'],
+            'Attention residual add': actual['attention_residual_flops'],
+            'FFN/MoE RMSNorm': actual['ffn_norm_flops'],
+            'MoE gate/router linear': actual['router_flops'],
+            'Grouped router softmax + Top-k': actual['router_select_flops'],
+            'SwiGLU gate projection(s)': (
+                actual['ffn_gate_flops'] + actual['moe_gate_flops']
+                + actual['shared_ffn_gate_flops']),
+            'SwiGLU up projection(s)': (
+                actual['ffn_up_flops'] + actual['moe_up_flops']
+                + actual['shared_ffn_up_flops']),
+            'SiLU + element-wise multiply': (
+                actual['ffn_activation_flops'] + actual['moe_activation_flops']
+                + actual['shared_ffn_activation_flops']),
+            'SwiGLU down projection(s)': (
+                actual['ffn_down_flops'] + actual['moe_down_flops']
+                + actual['shared_ffn_down_flops']),
+            'Gate-weight reduce + shared-expert add': actual['moe_reduce_flops'],
+            'FFN residual add': actual['ffn_residual_flops'],
+            'Final RMSNorm': actual['final_norm_flops'],
+            'LM head (last token/sequence)': actual['lm_head_flops'],
+        }
+
+    def test_b16_full_model_operators_match_mha40_reference_exactly(self):
+        for dataset, alignment_dataset in self.DATASETS.items():
+            with self.subTest(dataset=dataset):
+                rows = [row for row in self.alignment_rows
+                        if row['dataset'] == alignment_dataset]
+                expected: dict[str, int] = {}
+                for row in rows:
+                    expected[row['operator']] = (
+                        expected.get(row['operator'], 0)
+                        + int(row['total_ops']))
+                actual = self._logical_counts(dataset, 16)
+                by_operator = self._actual_by_reference_operator(actual)
+                self.assertEqual(set(by_operator), set(expected))
+                for operator, count in by_operator.items():
+                    with self.subTest(operator=operator):
+                        self.assertEqual(round(count), expected[operator])
+                self.assertEqual(round(actual['total_flops']),
+                                 sum(expected.values()))
+
+    def test_b128_is_linear_extension_of_b16(self):
+        for dataset in self.DATASETS:
+            with self.subTest(dataset=dataset):
+                b16 = self._logical_counts(dataset, 16)
+                b128 = self._logical_counts(dataset, 128)
+                for operator, value in self._actual_by_reference_operator(
+                        b16).items():
+                    self.assertEqual(
+                        round(self._actual_by_reference_operator(b128)[operator]),
+                        round(8 * value), operator)
+                self.assertEqual(round(b128['total_flops']),
+                                 round(8 * b16['total_flops']))
+
+    def test_mha40_architecture_parameters_match_reference(self):
+        model = models.get_model('Deepseek_V2_236B')
+        self.assertEqual((model.layers, model.dense_layers,
+                          model.sparse_layers), (60, 1, 59))
+        self.assertEqual((model.hidden, model.heads, model.kv_heads,
+                          model.head_dim), (5120, 40, 40, 128))
+        self.assertEqual(model.vocab, 102400)
+        self.assertTrue(model.qkv_fused)
+
+
 class TestStrategy(unittest.TestCase):
     def test_70b_does_not_fit_undivided_on_h100(self):
         model = models.get_model('Llama2_70B')

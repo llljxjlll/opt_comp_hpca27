@@ -193,10 +193,9 @@ def attention_block(model: ModelView, system: SystemSpec, tp: int,
                     include_dense_vector_ops: bool = False) -> LayerCost:
     """Q/K/V projections, causal attention, and O_proj for one layer, one rank.
 
-    `tokens` is the number of tokens this rank's attention sees.  Dense models
-    pass exact causal pairs with ``exact_causal=True``; the legacy full-square
-    input remains available to the MoE path, which is outside the dense-model
-    alignment scope.  The TP all-reduce after O_proj is added here.
+    `tokens` is the number of tokens this rank's attention sees.  Aligned dense
+    and MoE models pass exact causal pairs with ``exact_causal=True``.  The TP
+    all-reduce after O_proj is added here.
     """
     chip = system.chip
     sh = shard_attention(model, tp)

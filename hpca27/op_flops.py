@@ -4,8 +4,9 @@ The counts use the same tensor geometry as the latency model.  They represent
 useful work assigned to one active chip for the whole batch (all microbatches),
 excluding communication and PP bubble/idle time.  Dense once-only ops are
 averaged across PP stages so multiplying by the plan world size recovers the
-exact full-model logical count.  For MoE, the busiest EP rank is reported,
-including the configured routing imbalance.
+exact full-model logical count.  For MoE, selected EP plans report the busiest
+rank including the configured routing imbalance.  A non-EP tp=dp=pp=1 plan
+is also the exact logical-count view used by the alignment tests.
 """
 
 from __future__ import annotations
@@ -23,9 +24,12 @@ OP_COLUMNS = [
     'ffn_norm_flops', 'ffn_gate_flops', 'ffn_up_flops',
     'ffn_activation_flops', 'ffn_down_flops', 'ffn_residual_flops',
     'final_norm_flops', 'lm_head_flops',
-    'router_flops',
-    'moe_up_flops', 'moe_down_flops',
-    'shared_ffn_up_flops', 'shared_ffn_down_flops',
+    'router_flops', 'router_select_flops',
+    'moe_gate_flops', 'moe_up_flops', 'moe_activation_flops',
+    'moe_down_flops',
+    'shared_ffn_gate_flops', 'shared_ffn_up_flops',
+    'shared_ffn_activation_flops', 'shared_ffn_down_flops',
+    'moe_reduce_flops',
 ]
 
 
@@ -59,7 +63,7 @@ def _dense_attention(model: ModelView, tp: int, tokens: float,
 
 def _legacy_attention(model: ModelView, tp: int, tokens: float,
                       pair_sum: float) -> dict[str, float]:
-    """Pre-existing MoE accounting, outside the dense alignment scope."""
+    """Pre-alignment MoE attention accounting retained for other models."""
     sh = shard_attention(model, tp)
     h = model.hidden
     return {
@@ -73,10 +77,20 @@ def _legacy_attention(model: ModelView, tp: int, tokens: float,
     }
 
 
-def _ffn(tokens: float, hidden: int, inter_local: float,
-         prefix: str = 'ffn') -> dict[str, float]:
+def _legacy_ffn(tokens: float, hidden: int, inter_local: float,
+                prefix: str = 'ffn') -> dict[str, float]:
     return {
         f'{prefix}_up_flops': 4 * tokens * hidden * inter_local,
+        f'{prefix}_down_flops': 2 * tokens * inter_local * hidden,
+    }
+
+
+def _swiglu(tokens: float, hidden: int, inter_local: float,
+            prefix: str) -> dict[str, float]:
+    return {
+        f'{prefix}_gate_flops': 2 * tokens * hidden * inter_local,
+        f'{prefix}_up_flops': 2 * tokens * hidden * inter_local,
+        f'{prefix}_activation_flops': 8 * tokens * inter_local,
         f'{prefix}_down_flops': 2 * tokens * inter_local * hidden,
     }
 
@@ -120,6 +134,46 @@ def _add_scaled(dst: dict[str, float], src: dict[str, float],
         dst[key] = dst.get(key, 0.0) + value * scale
 
 
+def _legacy_moe_flops(out: dict[str, float], model: ModelView,
+                      batch: PrefillBatch, plan, tokens_rank: float,
+                      load_imbalance: float) -> None:
+    """Preserve the pre-alignment accounting for MoE models not in scope."""
+    sparse_layers = model.sparse_layers / plan.pp
+    dense_layers = model.dense_layers / plan.pp
+    pairs_rank = batch.attn_pair_sum / plan.dp
+
+    if sparse_layers:
+        _add_scaled(out, _legacy_attention(
+            model, plan.tp, tokens_rank, pairs_rank), sparse_layers)
+        out['router_flops'] += (
+            2 * tokens_rank * model.hidden * model.routed_experts
+            * sparse_layers)
+
+        n_mb = plan.n_microbatches if plan.pp > 1 else 1
+        tokens_ep_mb = batch.total_tokens / n_mb
+        recv_mb = ceil_div(
+            int(tokens_ep_mb * model.topk * (1 + load_imbalance)), plan.ep)
+        recv_rank = recv_mb * n_mb
+        out['moe_up_flops'] += (
+            4 * recv_rank * model.hidden * model.moe_inter * sparse_layers)
+        out['moe_down_flops'] += (
+            2 * recv_rank * model.moe_inter * model.hidden * sparse_layers)
+
+        if model.shared_experts:
+            inter_local = model.moe_inter * model.shared_experts / plan.tp
+            _add_scaled(
+                out,
+                _legacy_ffn(tokens_rank, model.hidden, inter_local,
+                            'shared_ffn'),
+                sparse_layers)
+
+    if dense_layers:
+        _add_scaled(out, _legacy_attention(
+            model, plan.tp, tokens_rank, pairs_rank), dense_layers)
+        _add_scaled(out, _legacy_ffn(
+            tokens_rank, model.hidden, model.inter / plan.tp), dense_layers)
+
+
 def per_chip_flops(model: ModelView, batch: PrefillBatch, result: PrefillResult,
                    load_imbalance: float = 0.1) -> dict[str, float]:
     """Return operator FLOPs executed by one chip for this selected result."""
@@ -128,8 +182,6 @@ def per_chip_flops(model: ModelView, batch: PrefillBatch, result: PrefillResult,
 
     # Summing all microbatches leaves one DP rank with 1/dp of the batch.
     tokens_rank = batch.total_tokens / plan.dp
-    pairs_rank = batch.attn_pair_sum / plan.dp
-
     if not model.is_moe:
         layers = model.layers / plan.pp
         causal_rank = batch.causal_pair_sum / plan.dp
@@ -141,43 +193,72 @@ def per_chip_flops(model: ModelView, batch: PrefillBatch, result: PrefillResult,
             model, plan.tp, plan.pp, tokens_rank,
             batch.batch_size / plan.dp), 1.0)
     else:
+        if model.moe_operator_graph != 'deepseek_mha40':
+            _legacy_moe_flops(
+                out, model, batch, plan, tokens_rank, load_imbalance)
+            out['total_flops'] = sum(out.values())
+            return out
+
         sparse_layers = model.sparse_layers / plan.pp
         dense_layers = model.dense_layers / plan.pp
+        causal_rank = batch.causal_pair_sum / plan.dp
+
+        # Attention geometry is shared by the dense first layer and the 59
+        # MoE layers in the MHA-40 surrogate.
+        _add_scaled(out, _dense_attention(
+            model, plan.tp, tokens_rank, causal_rank),
+                    sparse_layers + dense_layers)
 
         if sparse_layers:
-            _add_scaled(out, _legacy_attention(
-                model, plan.tp, tokens_rank, pairs_rank),
-                        sparse_layers)
+            out['ffn_norm_flops'] += (
+                model.norm_ops_per_element * tokens_rank * model.hidden
+                / plan.tp * sparse_layers)
             out['router_flops'] += (
                 2 * tokens_rank * model.hidden * model.routed_experts
                 * sparse_layers)
+            out['router_select_flops'] += (
+                (10 * tokens_rank * model.routed_experts
+                 + 4 * tokens_rank * model.topk) * sparse_layers)
 
-            # Match moe_prefill._ep_experts exactly: imbalance and ceil are
-            # applied per microbatch, then all microbatches are accumulated.
-            n_mb = plan.n_microbatches if plan.pp > 1 else 1
-            tokens_ep_mb = batch.total_tokens / n_mb
-            recv_mb = ceil_div(
-                int(tokens_ep_mb * model.topk * (1 + load_imbalance)), plan.ep)
-            recv_rank = recv_mb * n_mb
-            out['moe_up_flops'] += (
-                4 * recv_rank * model.hidden * model.moe_inter * sparse_layers)
-            out['moe_down_flops'] += (
-                2 * recv_rank * model.moe_inter * model.hidden * sparse_layers)
+            if plan.expert_parallel:
+                # Match moe_prefill._ep_experts exactly: imbalance and ceil
+                # are applied per microbatch, then all microbatches accumulate.
+                n_mb = plan.n_microbatches if plan.pp > 1 else 1
+                tokens_ep_mb = batch.total_tokens / n_mb
+                recv_mb = ceil_div(
+                    int(tokens_ep_mb * model.topk * (1 + load_imbalance)),
+                    plan.ep)
+                recv_rank = recv_mb * n_mb
+                routed_inter = model.moe_inter
+            else:
+                recv_rank = tokens_rank * model.topk
+                routed_inter = model.moe_inter / plan.tp
+            _add_scaled(
+                out,
+                _swiglu(recv_rank, model.hidden, routed_inter, 'moe'),
+                sparse_layers)
 
             if model.shared_experts:
                 inter_local = (model.moe_inter * model.shared_experts
                                / plan.tp)
                 _add_scaled(
                     out,
-                    _ffn(tokens_rank, model.hidden, inter_local, 'shared_ffn'),
+                    _swiglu(tokens_rank, model.hidden, inter_local,
+                            'shared_ffn'),
                     sparse_layers)
+            out['moe_reduce_flops'] += (
+                2 * model.topk * tokens_rank * model.hidden / plan.tp
+                * sparse_layers)
+            out['ffn_residual_flops'] += (
+                tokens_rank * model.hidden / plan.tp * sparse_layers)
 
         if dense_layers:
-            _add_scaled(out, _legacy_attention(
-                model, plan.tp, tokens_rank, pairs_rank),
-                        dense_layers)
-            _add_scaled(out, _ffn(tokens_rank, model.hidden,
-                                  model.inter / plan.tp), dense_layers)
+            _add_scaled(out, _dense_ffn(
+                model, plan.tp, tokens_rank), dense_layers)
+
+        _add_scaled(out, _dense_once(
+            model, plan.tp, plan.pp, tokens_rank,
+            batch.batch_size / plan.dp), 1.0)
 
     out['total_flops'] = sum(out.values())
     return out

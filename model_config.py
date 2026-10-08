@@ -46,6 +46,15 @@ class moe_model:
     dense_layers: int = 0
     sparse_layers: int = 0
 
+    # Logical architecture used by the prefill operator graph.  These mirror
+    # the dense-model fields so an MoE model can select fused projections and
+    # the aligned norm/position/FFN operator families explicitly.
+    ffn_type: str = 'swiglu'
+    norm_type: str = 'rmsnorm'
+    position_type: str = 'rope'
+    qkv_fused: bool = False
+    moe_operator_graph: str = 'legacy'
+
 @dataclass()
 class vision_model:
     """Vision-Language Model: ViT encoder + visual projector + LLM decoder."""
@@ -174,23 +183,30 @@ Qwen3_30B = moe_model(
 
 Deepseek_V2_236B = moe_model(
     model_name='Deepseek_V2_236B',
-    # att_type=ATT_TYPE.MLA,
-    # mlp_type=MLP_TYPE.Dense_Sparse,
+    # MHA-40 performance surrogate used by this project.  It is deliberately
+    # separate from the official 128-head MLA architecture.
+    att_type=ATT_TYPE.MHA,
+    mlp_type=MLP_TYPE.Dense_Sparse,
     hidden_dim=5120,
     inter_dim=12288,
     moe_inter_dim=1536,
     heads=40,
+    kv_heads=40,
+    head_dim=128,
     # q_lora_rank=1536,
     # kv_lora_rank=512,
     # qk_nope_head_dim=128,
     # qk_rope_head_dim=64,
     # v_head_dim=128,
-    # vocabulary_size=129280,
+    vocabulary_size=102400,
     routed_experts=160,
     shared_experts=2,
     activated_experts=6,
     layers=60,
-    dense_layers=0,
+    dense_layers=1,
+    sparse_layers=59,
+    qkv_fused=True,
+    moe_operator_graph='deepseek_mha40',
     # experts_per_group=1,
     batch_size=32,
     sequence_length=4096

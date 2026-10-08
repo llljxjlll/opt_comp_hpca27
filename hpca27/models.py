@@ -44,6 +44,7 @@ class ModelView:
     shared_experts: int = 0
     topk: int = 0
     dense_layers: int = 0
+    moe_operator_graph: str = 'legacy'
 
     # -- derived geometry --------------------------------------------------
     @property
@@ -127,13 +128,16 @@ def view(model, name: str | None = None) -> ModelView:
             hidden=model.hidden_dim, inter=model.inter_dim,
             layers=model.layers, heads=heads, kv_heads=kv_heads,
             head_dim=head_dim, vocab=vocab,
-            ffn_type='swiglu', norm_type='rmsnorm',
-            position_type='rope', qkv_fused=False,
+            ffn_type=getattr(model, 'ffn_type', 'swiglu'),
+            norm_type=getattr(model, 'norm_type', 'rmsnorm'),
+            position_type=getattr(model, 'position_type', 'rope'),
+            qkv_fused=getattr(model, 'qkv_fused', False),
             is_moe=True, moe_inter=model.moe_inter_dim,
             routed_experts=model.routed_experts,
             shared_experts=model.shared_experts,
             topk=model.activated_experts,
-            dense_layers=model.dense_layers)
+            dense_layers=model.dense_layers,
+            moe_operator_graph=getattr(model, 'moe_operator_graph', 'legacy'))
 
     return ModelView(
         name=name or model.model_name,

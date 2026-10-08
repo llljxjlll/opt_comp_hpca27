@@ -1,6 +1,6 @@
 """Evaluation of logical compute operators on one chip.
 
-GEMMs use a compute/HBM roofline.  Dense-model nonlinear and vector operators
+GEMMs use a compute/HBM roofline.  Aligned nonlinear and vector operators
 use the alignment trace's equivalent-op counts and are compute-only because the
 reference intentionally does not define their memory traffic.  Causal attention
 can use an exact valid-pair count on the dense alignment path.
@@ -56,7 +56,7 @@ class GemmOp:
 class VectorOp:
     """Compute-only equivalent-op model for nonlinear/vector operators.
 
-    Dense_Model_Operator_Alignment intentionally excludes memory traffic for
+    The operator-alignment references intentionally exclude memory traffic for
     these operators.  Keep that boundary here: the operator contributes its
     equivalent operations, while HBM traffic remains unchanged until a
     separate traffic reference is available.
