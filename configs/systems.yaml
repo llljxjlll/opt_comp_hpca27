@@ -66,11 +66,13 @@ systems:
       type: hierarchical
       n_groups: 2
       chips_per_group: 8
-      # intra_bw_tbps_bidir: 0.9  # Original: NVLink 4.0, 900 GB/s bidir per GPU
-      intra_bw_tbps_bidir: 4.0    # Experiment setting: 4 TB/s bidir per GPU
+      intra_bw_tbps_bidir: 0.9  # Original: NVLink 4.0, 900 GB/s bidir per GPU
+      #intra_bw_tbps_bidir: 4.0    # Experiment setting: 4 TB/s bidir per GPU
       inter_bw_tbps_bidir: 0.1    # 1x 400 Gb/s ConnectX-7 per GPU = 100 GB/s bidir
-      intra_bandwidth_utilization: 0.80  # sustained / advertised NVLink bandwidth
-      inter_bandwidth_utilization: 0.80  # sustained / advertised IB bandwidth
+      # intra_bandwidth_utilization: 0.80  # sustained / advertised NVLink bandwidth
+      # inter_bandwidth_utilization: 0.80  # sustained / advertised IB bandwidth
+      intra_bandwidth_utilization: 1.00  # sustained / advertised NVLink bandwidth
+      inter_bandwidth_utilization: 1.00  # sustained / advertised IB bandwidth
       intra_latency_us: 2.0
       inter_latency_us: 5.0
     gemm_precision: int8
@@ -86,9 +88,10 @@ systems:
     topology:
       type: switch
       n_chips: 8
-      # link_bw_tbps_bidir: 1.8   # Original: NVLink 5.0, 1.8 TB/s bidir per GPU
-      link_bw_tbps_bidir: 4.0     # Experiment setting: 4 TB/s bidir per GPU
-      bandwidth_utilization: 0.80 # sustained / advertised NVLink bandwidth
+      link_bw_tbps_bidir: 1.8   # Original: NVLink 5.0, 1.8 TB/s bidir per GPU
+      # link_bw_tbps_bidir: 4.0     # Experiment setting: 4 TB/s bidir per GPU
+      # bandwidth_utilization: 0.80 # sustained / advertised NVLink bandwidth
+      bandwidth_utilization: 1.00 # sustained / advertised NVLink bandwidth
       latency_us: 2.0
     gemm_precision: int8
     qk_precision: fp16
