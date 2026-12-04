@@ -81,6 +81,8 @@ class OpResult:
     t_ns: float
     flops: float
     bytes_moved: float
+    memory_precision: str = 'fp16'
+    operator_class: str = 'linear'
 
     @property
     def compute_bound(self) -> bool:
@@ -102,8 +104,12 @@ def eval_gemm(op: GemmOp, chip: ChipSpec, roofline_mode: str = 'max') -> OpResul
     rate = _rate_flop_per_ns(op, chip)
     t_compute = op.flops / rate if rate > 0 else 0.0
 
+    # HBM traffic precision is a hardware/runtime scenario parameter and need
+    # not equal the arithmetic precision.  The current experiment keeps INT8
+    # bulk GEMM compute while moving 16-bit values through HBM.
+    memory_precision = chip.hbm_precision
     nbytes = ((op.resolved_read_elems + op.resolved_write_elems)
-              * dtype_bytes(op.precision))
+              * dtype_bytes(memory_precision))
     t_hbm = nbytes / chip.hbm_b_per_ns
 
     if roofline_mode == 'max':
@@ -116,7 +122,9 @@ def eval_gemm(op: GemmOp, chip: ChipSpec, roofline_mode: str = 'max') -> OpResul
     return OpResult(name=op.name, domain=op.domain,
                     m=op.m, k=op.k, n=op.n, precision=op.precision,
                     t_compute_ns=t_compute, t_hbm_ns=t_hbm, t_ns=t,
-                    flops=op.flops, bytes_moved=nbytes)
+                    flops=op.flops, bytes_moved=nbytes,
+                    memory_precision=memory_precision,
+                    operator_class='linear')
 
 
 def eval_vector(op: VectorOp, chip: ChipSpec) -> OpResult:
@@ -131,7 +139,8 @@ def eval_vector(op: VectorOp, chip: ChipSpec) -> OpResult:
     return OpResult(name=op.name, domain=op.domain,
                     m=int(op.flops), k=0, n=0, precision=op.precision,
                     t_compute_ns=t_compute, t_hbm_ns=0.0, t_ns=t_compute,
-                    flops=op.flops, bytes_moved=0.0)
+                    flops=op.flops, bytes_moved=0.0,
+                    memory_precision='none', operator_class='nonlinear')
 
 
 def eval_all(ops: list[GemmOp], chip: ChipSpec,

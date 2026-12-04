@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from .blocks import (LayerCost, PrefillResult, attention_block,
                      dense_ffn_block, dense_once_cost)
+from .breakdown import TTFTBreakdown
 from .hardware import SystemSpec, dtype_bytes
 from .models import ModelView
 from .strategy import ParallelPlan
@@ -76,15 +77,29 @@ def run(model: ModelView, system: SystemSpec, batch: PrefillBatch,
     work = work + once
     ttft_ns = work.t_ns + bubble_ns
 
+    # Display the PP fill/drain as one additional stage breakdown per bubble
+    # slot.  This preserves TTFT while avoiding a seventh stacked category.
+    ttft_breakdown = (
+        TTFTBreakdown.from_resource_breakdown(work.breakdown)
+        + TTFTBreakdown.from_resource_breakdown(stage.breakdown).scaled(
+            plan.pp - 1))
+    context = f'{model.name} on {system.name} [{plan.label}]'
+    ttft_breakdown.assert_consistent(ttft_ns, context)
+
     bd = work.breakdown
     bd.pp_bubble_ns += bubble_ns
-    bd.assert_consistent(ttft_ns, f'{model.name} on {system.name} [{plan.label}]')
+    bd.assert_consistent(ttft_ns, context)
 
     return PrefillResult(
         system=system.name, model=model.name, batch_size=batch.batch_size,
         dataset=batch.dataset, seq_mode=batch.seq_mode, plan_label=plan.label,
         plan=plan, ttft_ns=ttft_ns, breakdown=bd,
-        total_tokens=batch.total_tokens,
+        total_tokens=batch.total_tokens, ttft_breakdown=ttft_breakdown,
+        gemm_precision=system.gemm_precision,
+        qk_precision=system.qk_precision,
+        hbm_precision=system.chip.hbm_precision,
+        comm_precision=system.comm_precision,
+        ep_comm_precision=system.ep_comm_precision,
         comm_overlap_mode=system.comm_overlap_mode,
         comm_overlap_scenario=system.comm_overlap_scenario,
         overlap_details=work.overlap_details, notes=notes)

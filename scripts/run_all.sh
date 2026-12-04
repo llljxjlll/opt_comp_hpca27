@@ -7,7 +7,7 @@ echo '=== unit tests ==='
 python -m unittest discover tests
 
 echo
-echo '=== main sweep: 4 systems x 6 models x 2 batch x 2 dataset (mean lengths) ==='
+echo '=== main sweep: 5 systems x 6 models x 2 batch x 2 dataset (mean lengths) ==='
 python run_experiment.py
 
 echo

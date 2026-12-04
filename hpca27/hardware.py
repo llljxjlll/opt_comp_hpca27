@@ -30,6 +30,9 @@ class ChipSpec:
     peak_tflops: dict[str, float]
     hbm_bw_tbps: float
     hbm_cap_gb: float
+    # Precision used to account all HBM reads/writes.  This is deliberately
+    # independent of GEMM arithmetic precision for mixed-precision studies.
+    hbm_precision: str = 'fp16'
     # optical-electronic hybrid chips only; None for GPUs
     optical_tflops: float | None = None
     electronic_tflops: float | None = None
@@ -89,10 +92,9 @@ class SystemSpec:
     # precision used for the bulk GEMMs and for QK^T
     gemm_precision: str = 'int8'
     qk_precision: str = 'fp16'
-    # precision on the wire.  Collectives reduce activations, not the INT8
-    # operands: an all-reduce of INT8 partial sums is not a thing, so TP
-    # all-reduces and pipeline p2p move FP16 data even in a W8A8 deployment.
-    comm_precision: str = 'fp16'
+    # Precision on the wire.  This experiment explicitly studies 8-bit TP/PP
+    # communication independently of the GEMM arithmetic and HBM precisions.
+    comm_precision: str = 'fp8'
     # MoE dispatch/combine can legitimately ship FP8 tokens (DeepEP-style)
     ep_comm_precision: str = 'fp8'
     # optical-electronic overlap mode for hybrid chips: 'pipeline' | 'basic' | 'serial'
@@ -122,6 +124,7 @@ def _build_chip(name: str, spec: dict) -> ChipSpec:
         peak_tflops=dict(spec['peak_tflops']),
         hbm_bw_tbps=spec['hbm_bw_tbps'],
         hbm_cap_gb=spec['hbm_cap_gb'],
+        hbm_precision=spec.get('hbm_precision', 'fp16'),
         optical_tflops=spec.get('optical_tflops'),
         electronic_tflops=spec.get('electronic_tflops'),
         hybrid_bonding_bw_tbps=spec.get('hybrid_bonding_bw_tbps'),
@@ -157,7 +160,7 @@ def load_systems(path: str | None = None) -> dict[str, SystemSpec]:
             topology=topo,
             gemm_precision=s.get('gemm_precision', 'int8'),
             qk_precision=s.get('qk_precision', 'fp16'),
-            comm_precision=s.get('comm_precision', 'fp16'),
+            comm_precision=s.get('comm_precision', 'fp8'),
             ep_comm_precision=s.get('ep_comm_precision', 'fp8'),
             overlap_mode=s.get('overlap_mode', 'pipeline'),
             overlap_chunks=s.get('overlap_chunks', 8),

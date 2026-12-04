@@ -4,6 +4,7 @@
 systems:
   - dgx_h100_2x8
   - dgx_b200_1x8
+  - dgx_b200_4tb
   - wafer_b200_8
   - wafer_lightening_16
 
@@ -49,6 +50,7 @@ strategy:
 output:
   dir: output
   results_csv: prefill_results.csv       # one row per (workload case, config)
+  breakdown_csv: prefill_breakdown.csv   # six mutually exclusive TTFT categories
   plan_search_csv: plan_search.csv       # every parallel plan considered
   op_comp_breakdown_csv: op_comp_breakdown.csv  # per-chip FLOPs of selected plans
   overlap_detail_csv: overlap_detail.csv  # one row per fused operator archetype

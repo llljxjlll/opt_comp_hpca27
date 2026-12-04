@@ -11,11 +11,15 @@ from .evaluate import Search
 RESULT_COLUMNS = [
     'case', 'system', 'model', 'batch_size', 'dataset', 'seq_mode',
     'total_tokens', 'plan', 'tp', 'dp', 'pp', 'ep',
+    'gemm_precision', 'qk_precision', 'hbm_precision',
+    'comm_precision', 'ep_comm_precision',
     'gemm_collective_overlap', 'overlap_scenario', 'calibration_method',
     'evidence_level', 'effective_chunks', 'shape_extrapolated',
     'ttft_ms', 'throughput_tok_per_s', 'throughput_req_per_s',
     'compute_ms', 'comm_ms', 'hbm_ms', 'hbm_total_ms',
-    'compute_gpu_ms', 'compute_optical_ms', 'compute_electronic_ms',
+    'compute_gpu_ms', 'compute_gpu_linear_ms', 'compute_gpu_nonlinear_ms',
+    'compute_optical_ms', 'compute_electronic_ms',
+    'compute_electronic_exposed_ms',
     'comm_tp_ms', 'comm_ep_ms', 'comm_pp_ms', 'comm_dp_ms',
     'opt_elec_transfer_ms', 'pp_bubble_ms', 'overlap_overhead_ms',
     'opt_elec_overlap_saved_ms', 'tp_overlap_saved_ms',
@@ -27,7 +31,7 @@ RESULT_COLUMNS = [
 def case_key(res: PrefillResult) -> str:
     """Label of the workload case a result belongs to.
 
-    Rows sharing a case label are the four hardware configurations of the same
+    Rows sharing a case label are the configured hardware variants of the same
     workload, and are written adjacently.
     """
     return f'{res.model}/{res.dataset}/bs{res.batch_size}'
@@ -39,7 +43,7 @@ def sort_results(results: list[PrefillResult], models: list[str],
     """Order rows so that the systems of one workload case sit together.
 
     Within each group the ordering follows the sweep configuration, not
-    alphabetical order, so the four hardware configurations always appear in the
+    alphabetical order, so the hardware configurations always appear in the
     same sequence.
     """
     def rank(seq, value):
@@ -69,6 +73,11 @@ def result_row(res: PrefillResult) -> dict:
         'total_tokens': res.total_tokens, 'plan': res.plan_label,
         'tp': res.plan.tp, 'dp': res.plan.dp, 'pp': res.plan.pp,
         'ep': res.plan.ep,
+        'gemm_precision': res.gemm_precision,
+        'qk_precision': res.qk_precision,
+        'hbm_precision': res.hbm_precision,
+        'comm_precision': res.comm_precision,
+        'ep_comm_precision': res.ep_comm_precision,
         'gemm_collective_overlap': res.comm_overlap_mode,
         'overlap_scenario': res.comm_overlap_scenario,
         'calibration_method': ';'.join(methods),
@@ -85,6 +94,53 @@ def result_row(res: PrefillResult) -> dict:
     }
     for k, v in bd.as_ms_dict().items():
         row[k] = round(v, 4)
+    return row
+
+
+BREAKDOWN_COLUMNS = [
+    'case', 'system', 'model', 'batch_size', 'dataset', 'seq_mode',
+    'total_tokens', 'plan', 'tp', 'dp', 'pp', 'ep',
+    'gemm_collective_overlap', 'overlap_scenario',
+    'ttft_ms',
+    'compute_gpu_linear_ms', 'compute_gpu_nonlinear_ms',
+    'comm_exposed_ms', 'hbm_exposed_ms',
+    'compute_optical_ms', 'compute_electronic_exposed_ms',
+    'breakdown_sum_ms', 'breakdown_error_ms',
+    'pp_bubble_ms', 'notes',
+]
+
+
+def breakdown_row(res: PrefillResult) -> dict:
+    """One six-way, mutually exclusive TTFT display breakdown."""
+    display = res.ttft_breakdown
+    display.assert_consistent(
+        res.ttft_ns, f'{res.model} on {res.system} [{res.plan_label}]')
+    row = {
+        'case': case_key(res),
+        'system': res.system,
+        'model': res.model,
+        'batch_size': res.batch_size,
+        'dataset': res.dataset,
+        'seq_mode': res.seq_mode,
+        'total_tokens': res.total_tokens,
+        'plan': res.plan_label,
+        'tp': res.plan.tp,
+        'dp': res.plan.dp,
+        'pp': res.plan.pp,
+        'ep': res.plan.ep,
+        'gemm_collective_overlap': res.comm_overlap_mode,
+        'overlap_scenario': res.comm_overlap_scenario,
+        'ttft_ms': round(res.ttft_ns / 1e6, 6),
+        'breakdown_sum_ms': round(display.total_ns / 1e6, 6),
+        'breakdown_error_ms': round(
+            (display.total_ns - res.ttft_ns) / 1e6, 12),
+        # Retained only as a diagnostic showing how much latency was
+        # redistributed across the six categories.
+        'pp_bubble_ms': round(res.breakdown.pp_bubble_ns / 1e6, 6),
+        'notes': '; '.join(res.notes),
+    }
+    for key, value in display.as_ms_dict().items():
+        row[key] = round(value, 6)
     return row
 
 
@@ -159,7 +215,12 @@ def plan_rows(search: Search, model: str, system: str, batch_size: int,
 def write_csv(rows: list[dict], path: str, columns: list[str]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=columns, extrasaction='ignore')
+        w = csv.DictWriter(
+            f,
+            fieldnames=columns,
+            extrasaction='ignore',
+            lineterminator='\n',
+        )
         w.writeheader()
         w.writerows(rows)
 
@@ -236,7 +297,7 @@ TABLE_COLUMNS = [
 
 _TABLE_LEGEND = """\
 Prefill TTFT and compute/communication breakdown.
-All times in ms.  The four hardware configurations of each workload case are
+All times in ms.  The hardware configurations of each workload case are
 grouped together; within a group the fastest TTFT is marked with *.
 
   compute      = compute_gpu + compute_optical + compute_electronic

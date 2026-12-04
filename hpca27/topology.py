@@ -5,7 +5,7 @@ is how vendors quote NVLink / IB / wafer D2D), are halved internally to get the
 per-direction rate, and are multiplied by a configurable utilization factor to
 model protocol overhead and links that do not sustain their advertised peak.
 
-Three topologies cover the four systems under study:
+Three topology classes cover the systems under study:
 
     SwitchDomain  -- a flat all-to-all connected domain (NVLink inside a DGX,
                      or a whole NVLink domain spanning two nodes).

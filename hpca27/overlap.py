@@ -57,7 +57,7 @@ class OverlapStats:
     n_chunks: int
 
     @property
-    def t_exposed_ns(self) -> float:
+    def t_exposed_electronic_ns(self) -> float:
         """Electronic + transfer time NOT hidden behind the optical pipeline.
 
         By construction t_total == t_optical + t_exposed, which is what keeps
@@ -66,12 +66,17 @@ class OverlapStats:
         return max(0.0, self.t_total_ns - self.t_optical_ns)
 
     @property
+    def t_exposed_ns(self) -> float:
+        """Backward-compatible short name for the exposed electronic path."""
+        return self.t_exposed_electronic_ns
+
+    @property
     def t_saved_ns(self) -> float:
         return max(0.0, self.t_serial_ns - self.t_total_ns)
 
     @property
     def electronic_hidden(self) -> bool:
-        return self.t_exposed_ns <= 0.0
+        return self.t_exposed_electronic_ns <= 0.0
 
 
 def attention_overlap(t_q: float, t_k: float, t_v: float, t_sv: float,

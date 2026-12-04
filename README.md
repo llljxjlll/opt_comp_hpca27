@@ -1,6 +1,6 @@
-# opt_comp_exp_hpca27 — distributed inference prefill across four topologies
+# opt_comp_exp_hpca27 — distributed inference prefill across five configurations
 
-Analytical prefill cost model comparing four multi-chip systems on dense and
+Analytical prefill cost model comparing five multi-chip configurations on dense and
 MoE LLM prefill, reporting TTFT / throughput with a compute-vs-communication
 breakdown.
 
@@ -11,6 +11,7 @@ python run_experiment.py --list        # what systems and models exist
 python run_experiment.py --gemm-collective-overlap on \
   --overlap-scenario conservative      # paper-calibrated TP overlap projection
 python run_experiment.py --overlap-preset all  # lightening: opt-elec + TP overlap
+python -m hpca27.generate_prefill_trace         # GPT-3 175B bs16 overlap traces
 ./scripts/run_all.sh                   # main sweep + overlap ablations
 ```
 
@@ -26,6 +27,7 @@ Only dependency beyond the standard library is **PyYAML**.
 |---|---|---|
 | `dgx_h100_2x8` | 16× H100 SXM | NVLink 900 GB/s bidir inside a node, InfiniBand 100 GB/s bidir per GPU between the two nodes |
 | `dgx_b200_1x8` | **8×** B200 | one DGX node, flat NVLink domain, 1.8 TB/s bidir per GPU |
+| `dgx_b200_4tb` | **8×** B200 | bandwidth-only control for `dgx_b200_1x8`, 4 TB/s bidir per GPU |
 | `wafer_b200_8` | **8×** B200 dies on wafer | 2×4 mesh, D2D 4 TB/s bidir per link |
 | `wafer_lightening_16` | 16× lightening | 4×4 mesh, D2D 4 TB/s bidir per link |
 | `wafer_lightening_16_no_overlap` | 16× lightening | ablation: optical-electronic overlap disabled |
@@ -59,11 +61,11 @@ requirements is tagged `ASSUMPTION` there. The ones to know about:
 
 ### Precision
 
-INT8 (W8A8) for all bulk GEMMs. Per the requirement, **GPUs compute QK^T in
+INT8 arithmetic for all bulk GEMMs, while all modeled HBM reads/writes use
+FP16-sized elements (2 bytes). Per the requirement, **GPUs compute QK^T in
 FP16**, i.e. at half the INT8 rate; on lightening, QK^T and softmax run on the
-electronic die instead. Collectives move FP16 activations (`comm_precision`) —
-INT8 partial sums are not what gets all-reduced — and MoE dispatch/combine move
-FP8 tokens (`ep_comm_precision`, DeepEP-style).
+electronic die instead. TP/PP collectives and MoE dispatch/combine move 8-bit
+activations (`comm_precision: fp8`, `ep_comm_precision: fp8`).
 
 ## Models
 
@@ -170,9 +172,9 @@ Analytical, no discrete-event simulation.
 
 ## Reading the results
 
-The sweep is 3 models × 2 datasets × 2 batch sizes = **12 workload cases**, each
-evaluated on the **4 hardware configurations** with its own best parallel plan —
-48 rows. Rows are ordered so the four configurations of a workload case are
+The sweep is 6 models × 2 datasets × 2 batch sizes = **24 workload cases**, each
+evaluated on the **5 hardware configurations** with its own best parallel plan —
+120 rows. Rows are ordered so the five configurations of a workload case are
 adjacent, and a `case` column (`<model>/<dataset>/bs<N>`) labels the group.
 
 Three files in `output/`:
@@ -182,6 +184,7 @@ Three files in `output/`:
 | `summary_table.txt` | the deliverable: grouped fixed-width table, best TTFT per case marked `*`, column legend at the top |
 | `summary_table.md` | same content as Markdown, for pasting into a document |
 | `prefill_results.csv` | all columns, for plotting |
+| `prefill_breakdown.csv` | six mutually exclusive TTFT display categories; PP fill/drain is distributed using the stage breakdown |
 | `plan_search.csv` | every parallel plan considered, with why the infeasible ones were rejected |
 | `op_comp_breakdown.csv` | per-chip operator FLOPs for each selected row in the summary table |
 
@@ -189,10 +192,11 @@ Three files in `output/`:
 
 | column group | meaning |
 |---|---|
-| `case` | workload case label; the four configurations of a case are adjacent |
+| `case` | workload case label; the five configurations of a case are adjacent |
 | `ttft_ms`, `throughput_tok_per_s`, `throughput_req_per_s` | headline numbers |
 | `compute_ms`, `comm_ms`, `hbm_ms`, `hbm_total_ms` | top-level breakdown; `hbm_ms` is exposed stall and `hbm_total_ms` is full raw HBM service time |
-| `compute_gpu_ms`, `compute_optical_ms`, `compute_electronic_ms` | which silicon |
+| `compute_gpu_ms`, `compute_gpu_linear_ms`, `compute_gpu_nonlinear_ms` | GPU compute and its GEMM/linear versus vector/nonlinear split; the two split columns sum to `compute_gpu_ms` |
+| `compute_optical_ms`, `compute_electronic_ms`, `compute_electronic_exposed_ms` | lightening full optical compute, full electronic compute, and exposed electronic work: ordinary electronic ops plus the attention electronic-side critical-path residue not hidden by the optical pipeline |
 | `comm_tp_ms`, `comm_ep_ms`, `comm_pp_ms`, `comm_dp_ms` | which collective |
 | `opt_elec_transfer_ms` | optical↔electronic die traffic |
 | `pp_bubble_ms` | pipeline fill/drain |
@@ -210,6 +214,31 @@ Two conventions to keep in mind:
 - for lightening, `compute_electronic_ms` and `opt_elec_transfer_ms` are the
   **full** costs and `overlap_saved_ms` credits back what was hidden. So the
   fractions can sum above 100%; read `overlap_saved_ms` alongside them.
+- `compute_electronic_exposed_ms` is a diagnostic critical-path quantity. The
+  optical/electronic overlap model schedules electronic compute and die-to-die
+  transfer as one dependency path, so its exposed residue includes the effect
+  of that transfer; `compute_electronic_ms` and `opt_elec_transfer_ms` retain
+  the two full, unambiguous service-time components.
+
+`prefill_breakdown.csv` uses the exact display identity
+
+```text
+ttft_ms = compute_gpu_linear_ms + compute_gpu_nonlinear_ms
+          + comm_exposed_ms + hbm_exposed_ms
+          + compute_optical_ms + compute_electronic_exposed_ms
+```
+
+where
+
+```text
+comm_exposed_ms = comm_ms - tp_overlap_saved_ms
+                  - ep_overlap_saved_ms + overlap_overhead_ms
+```
+
+For PP plans, each stage category is multiplied by
+`n_microbatches + pp - 1`, while once-only work is added once. The original
+`pp_bubble_ms` remains in the file as a diagnostic but is not a seventh
+additive category.
 
 ### What the model says
 
@@ -227,6 +256,7 @@ divisible:
 | `wafer_lightening_16` | 16 | 40.3 POPS |
 | `wafer_b200_8` | 8 | 36.0 POPS |
 | `dgx_b200_1x8` | 8 | 36.0 POPS |
+| `dgx_b200_4tb` | 8 | 36.0 POPS |
 | `dgx_h100_2x8` | 16 | 31.7 POPS |
 
 `wafer_lightening_16` beats `wafer_b200_8` by 2–6% on dense: 12% more compute,
@@ -261,7 +291,7 @@ should for an O(S²) term.
 ## Layout
 
 ```
-configs/systems.yaml       4 systems + chip specs; all ASSUMPTIONs live here
+configs/systems.yaml       systems + chip specs; all ASSUMPTIONs live here
 configs/experiment.yaml    sweep matrix, cost-model and strategy knobs
 dataset/                   Azure LLM inference traces (code, conv)
 model_config.py            model definitions (shared lineage with opt_comp_exp2)

@@ -222,13 +222,14 @@ def overlap_profile(system_name: str, m: int, k: int, n: int, tp: int,
     tile_overhead += ((chunks - 1)
                       * float(spec.get('optical_tile_publish_ns', 0.0)))
     if spec.get('interface_transfer_enabled', False):
-        # TP collectives move FP16 activations in this project.  This term is
+        # Use the target system's configured wire precision.  This term is
         # disabled unless the architecture explicitly requires the D2D path to
         # cross the optical/electronic interface.
         interface_bw = float(spec['interface_bandwidth_tbps'])
         if interface_bw <= 0:
             raise ValueError('interface_bandwidth_tbps must be positive')
-        interface_bytes = m * n * dtype_bytes('fp16')
+        interface_precision = load_systems()[system_name].comm_precision
+        interface_bytes = m * n * dtype_bytes(interface_precision)
         tile_overhead += interface_bytes / tbps_to_b_per_ns(interface_bw)
 
     gemm_slowdown = (float(defaults.get('gemm_slowdown', 1.0))

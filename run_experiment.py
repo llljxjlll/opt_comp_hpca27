@@ -46,6 +46,10 @@ def parse_args(argv=None):
     p.add_argument('--dataset', help='comma-separated datasets (code, conv)')
     p.add_argument('--seq-mode', help='mean | sample (comma-separated for both)')
     p.add_argument('--out', help='output directory')
+    p.add_argument('--results-csv',
+                   help='override only the result CSV path (absolute or relative to cwd)')
+    p.add_argument('--breakdown-csv',
+                   help='override the six-category TTFT breakdown CSV path')
     p.add_argument('--detail', action='store_true',
                    help='print the full breakdown for every configuration')
     p.add_argument('--column-view', action='store_true',
@@ -169,11 +173,17 @@ def main(argv=None) -> int:
         print()
     print(report.format_grouped_table(results))
 
-    results_path = os.path.join(out_dir, out_cfg.get('results_csv',
-                                                     'prefill_results.csv'))
+    results_path = (args.results_csv or os.path.join(
+        out_dir, out_cfg.get('results_csv', 'prefill_results.csv')))
     report.write_csv([report.result_row(r) for r in results], results_path,
                      report.RESULT_COLUMNS)
     print(f'wrote {len(results)} rows -> {results_path}')
+
+    breakdown_path = (args.breakdown_csv or os.path.join(
+        out_dir, out_cfg.get('breakdown_csv', 'prefill_breakdown.csv')))
+    report.write_csv([report.breakdown_row(r) for r in results],
+                     breakdown_path, report.BREAKDOWN_COLUMNS)
+    print(f'wrote six-way TTFT breakdown -> {breakdown_path}')
 
     op_rows = []
     for res in results:

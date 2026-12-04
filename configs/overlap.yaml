@@ -45,6 +45,12 @@ systems:
     conservative_transfer: 0.75
     optimistic_transfer: 1.0
 
+  # Same B200 overlap calibration; target C is recomputed at 4 TB/s.
+  dgx_b200_4tb:
+    method: b200_ar_from_rs
+    conservative_transfer: 0.75
+    optimistic_transfer: 1.0
+
   wafer_b200_8:
     method: wafer_b200_from_b200_ar
     mesh_transfer_conservative: 0.5

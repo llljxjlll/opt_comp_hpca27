@@ -74,6 +74,9 @@ def _divisors(n: int) -> list[int]:
 def per_chip_memory_bytes(model: ModelView, system: SystemSpec,
                           plan: ParallelPlan, total_tokens: int) -> float:
     """Weights + KV cache resident on one chip under `plan`."""
+    # Capacity accounting remains the configured resident model/KV format.
+    # ``chip.hbm_precision`` controls transferred bytes in the roofline model;
+    # changing an access width must not silently change model residency.
     b = dtype_bytes(system.gemm_precision)
     layer_shards = plan.tp * plan.pp
 

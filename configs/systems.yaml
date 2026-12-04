@@ -20,6 +20,7 @@ chips:
       tf32: 495.0       # TF32 dense tensor, for reference
     hbm_bw_tbps: 3.35   # HBM3
     hbm_cap_gb: 80.0
+    hbm_precision: fp16 # experiment: all HBM reads/writes use 16-bit elements
     mfu: {gemm: 0.8, attn: 0.6}
     notes: 'H100 SXM, DGX H100'
 
@@ -30,6 +31,7 @@ chips:
       fp32: 80.0        # ASSUMPTION: FP32 CUDA-core GEMM, not used by any path here
     hbm_bw_tbps: 8.0    # HBM3e
     hbm_cap_gb: 180.0
+    hbm_precision: fp16 # experiment: all HBM reads/writes use 16-bit elements
     mfu: {gemm: 0.8, attn: 0.6}
     notes: 'B200, used both in DGX B200 and as a wafer-mounted die'
 
@@ -51,6 +53,7 @@ chips:
     hybrid_bonding_bw_tbps: 16.0  # ASSUMPTION: same as opt_comp_exp2/dse_config.yaml
     hbm_bw_tbps: 8.0            # ASSUMPTION: matches a wafer-mounted B200 die
     hbm_cap_gb: 180.0           # ASSUMPTION
+    hbm_precision: fp16         # experiment: all HBM reads/writes use 16-bit elements
     mfu: {gemm: 0.8, attn: 0.6}
     notes: 'optical-electronic hybrid chip on wafer'
 
@@ -77,6 +80,8 @@ systems:
       inter_latency_us: 5.0
     gemm_precision: int8
     qk_precision: fp16            # requirement: GPUs compute QK^T in FP16
+    comm_precision: fp8           # experiment: TP/PP communication uses 8-bit elements
+    ep_comm_precision: fp8
     overlap_mode: serial
     notes: 'baseline: TP inside a node is cheap, crossing nodes is 9x slower'
 
@@ -95,8 +100,28 @@ systems:
       latency_us: 2.0
     gemm_precision: int8
     qk_precision: fp16
+    comm_precision: fp8
+    ep_comm_precision: fp8
     overlap_mode: serial
     notes: 'single node, so no slow link to cross: one flat NVLink domain'
+
+  # -- 2b. bandwidth-only control: same DGX B200, 4 TB/s per GPU -----------
+  dgx_b200_4tb:
+    label: '1x DGX B200 (8x B200, 4 TB/s control)'
+    chip: b200
+    n_chips: 8
+    topology:
+      type: switch
+      n_chips: 8
+      link_bw_tbps_bidir: 4.0     # control variable; only change vs dgx_b200_1x8
+      bandwidth_utilization: 1.00
+      latency_us: 2.0
+    gemm_precision: int8
+    qk_precision: fp16
+    comm_precision: fp8
+    ep_comm_precision: fp8
+    overlap_mode: serial
+    notes: 'bandwidth-only control for dgx_b200_1x8; 4 TB/s bidir per GPU'
 
   # -- 3. eight B200 dies on a wafer, 2-D mesh -----------------------------
   wafer_b200_8:
@@ -112,6 +137,8 @@ systems:
       latency_us: 0.5
     gemm_precision: int8
     qk_precision: fp16
+    comm_precision: fp8
+    ep_comm_precision: fp8
     overlap_mode: serial
     notes: 'half the chip count of the other systems, by design'
 
@@ -128,6 +155,8 @@ systems:
       bandwidth_utilization: 0.60 # sustained / advertised wafer D2D bandwidth
       latency_us: 0.5
     gemm_precision: int8
+    comm_precision: fp8
+    ep_comm_precision: fp8
     overlap_mode: pipeline        # optical-electronic parallelism on
     overlap_chunks: 8
     notes: 'QK^T runs on the electronic die, hidden under the optical pipeline'
@@ -145,5 +174,7 @@ systems:
       bandwidth_utilization: 0.60
       latency_us: 0.5
     gemm_precision: int8
+    comm_precision: fp8
+    ep_comm_precision: fp8
     overlap_mode: serial
-    notes: 'ablation only; not part of the 4-system main comparison'
+    notes: 'ablation only; not part of the 5-system main comparison'

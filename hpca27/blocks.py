@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .breakdown import Breakdown
+from .breakdown import Breakdown, TTFTBreakdown
 from .hardware import SystemSpec, dtype_bytes
 from .models import ModelView
 from .ops import (ELECTRONIC, GPU, OPTICAL, GemmOp, OpResult, VectorOp,
@@ -55,6 +55,12 @@ class PrefillResult:
     ttft_ns: float
     breakdown: Breakdown
     total_tokens: int
+    ttft_breakdown: TTFTBreakdown
+    gemm_precision: str = 'int8'
+    qk_precision: str = 'fp16'
+    hbm_precision: str = 'fp16'
+    comm_precision: str = 'fp8'
+    ep_comm_precision: str = 'fp8'
     comm_overlap_mode: str = 'off'
     comm_overlap_scenario: str = 'conservative'
     overlap_details: list[OverlapRecord] = field(default_factory=list)
@@ -110,6 +116,18 @@ def charge_op(bd: Breakdown, res: OpResult) -> None:
     """Add one op's time to a Breakdown, preserving sum(fields) == t_ns."""
     bucket = _COMPUTE_BUCKET[res.domain]
     setattr(bd, bucket, getattr(bd, bucket) + res.t_compute_ns)
+    if res.domain == GPU:
+        split_bucket = ('compute_gpu_nonlinear_ns'
+                        if res.operator_class == 'nonlinear'
+                        else 'compute_gpu_linear_ns')
+        setattr(bd, split_bucket,
+                getattr(bd, split_bucket) + res.t_compute_ns)
+    elif res.domain == ELECTRONIC:
+        # Electronic ops charged normally are outside the special attention
+        # pipeline and are therefore fully exposed.  Electronic attention is
+        # charged as an aggregate below, where only its pipeline residue is
+        # added to this diagnostic.
+        bd.compute_electronic_exposed_ns += res.t_compute_ns
     bd.hbm_ns += max(0.0, res.t_ns - res.t_compute_ns)
     bd.hbm_total_ns += res.t_hbm_ns
 
@@ -290,6 +308,12 @@ def attention_block(model: ModelView, system: SystemSpec, tp: int,
         for r in (*r_projections, r_sv):
             charge_op(cost.breakdown, r)          # contributes t_optical
         cost.breakdown.compute_electronic_ns += t_elec
+        # The overlap model treats electronic work and die-to-die transfer as
+        # one dependency path.  Its residual above the optical makespan is the
+        # exposed electrical-side path; retain it as a diagnostic split while
+        # the full electronic and transfer costs remain in the exact identity.
+        cost.breakdown.compute_electronic_exposed_ns += (
+            st.t_exposed_electronic_ns)
         cost.breakdown.opt_elec_transfer_ns += to_elec + from_elec
         cost.breakdown.opt_elec_overlap_saved_ns += st.t_saved_ns
         cost.t_ns += st.t_total_ns

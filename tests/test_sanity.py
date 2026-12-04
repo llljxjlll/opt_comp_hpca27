@@ -10,7 +10,8 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hpca27 import evaluate, models                                  # noqa: E402
-from hpca27.blocks import LayerCost                                  # noqa: E402
+from hpca27.blocks import LayerCost, vector_result                   # noqa: E402
+from hpca27.breakdown import TTFTBreakdown                           # noqa: E402
 from hpca27.hardware import load_systems                             # noqa: E402
 from hpca27.ops import GPU, GemmOp, eval_gemm                        # noqa: E402
 from hpca27.op_flops import per_chip_flops                           # noqa: E402
@@ -26,8 +27,8 @@ from hpca27.workload import (DATASET_MEAN_SEQ, make_batch,           # noqa: E40
                              trace_mean)
 
 SYSTEMS = load_systems()
-MAIN_SYSTEMS = ['dgx_h100_2x8', 'dgx_b200_1x8', 'wafer_b200_8',
-                'wafer_lightening_16']
+MAIN_SYSTEMS = ['dgx_h100_2x8', 'dgx_b200_1x8', 'dgx_b200_4tb',
+                'wafer_b200_8', 'wafer_lightening_16']
 
 
 class TestRoofline(unittest.TestCase):
@@ -39,8 +40,9 @@ class TestRoofline(unittest.TestCase):
         # 2*m*k*n FLOP at 1979 TOPS * 0.8 MFU
         expect_compute = 2 * m * k * n / (1979.0 * 0.8 * 1e3)
         self.assertAlmostEqual(res.t_compute_ns, expect_compute, places=6)
-        # bytes = (m*k + k*n + m*n) * 1 B at 3.35 TB/s
-        expect_hbm = 3 * m * k / (3.35 * 1e3)
+        # HBM traffic is FP16 even though tensor-core arithmetic is INT8:
+        # bytes = (m*k + k*n + m*n) * 2 B at 3.35 TB/s.
+        expect_hbm = 3 * m * k * 2 / (3.35 * 1e3)
         self.assertAlmostEqual(res.t_hbm_ns, expect_hbm, places=6)
         self.assertAlmostEqual(res.t_ns, max(expect_compute, expect_hbm), places=6)
 
@@ -49,6 +51,15 @@ class TestRoofline(unittest.TestCase):
         i8 = eval_gemm(GemmOp('a', 512, 512, 512, GPU, 'int8'), chip)
         f16 = eval_gemm(GemmOp('b', 512, 512, 512, GPU, 'fp16'), chip)
         self.assertAlmostEqual(f16.t_compute_ns / i8.t_compute_ns, 2.0, places=6)
+        self.assertEqual(i8.memory_precision, 'fp16')
+        self.assertAlmostEqual(i8.t_hbm_ns, f16.t_hbm_ns, places=6)
+
+    def test_experiment_memory_and_communication_precisions(self):
+        for name, system in SYSTEMS.items():
+            with self.subTest(system=name):
+                self.assertEqual(system.chip.hbm_precision, 'fp16')
+                self.assertEqual(system.comm_precision, 'fp8')
+                self.assertEqual(system.ep_comm_precision, 'fp8')
 
     def test_roofline_sum_mode_is_slower(self):
         chip = SYSTEMS['dgx_h100_2x8'].chip
@@ -62,6 +73,9 @@ class TestRoofline(unittest.TestCase):
         res = eval_gemm(GemmOp('t', 32, 4096, 32, GPU, 'int8'), chip)
         cost = LayerCost()
         cost.add_op(res)
+        self.assertAlmostEqual(cost.breakdown.compute_gpu_linear_ns,
+                               res.t_compute_ns)
+        self.assertEqual(cost.breakdown.compute_gpu_nonlinear_ns, 0.0)
         self.assertAlmostEqual(cost.breakdown.hbm_total_ns, res.t_hbm_ns)
         self.assertAlmostEqual(
             cost.breakdown.hbm_ns,
@@ -70,6 +84,23 @@ class TestRoofline(unittest.TestCase):
                                 cost.breakdown.hbm_ns)
         # The diagnostic total must not be added to the critical-path identity.
         self.assertAlmostEqual(cost.breakdown.total_ns, cost.t_ns)
+
+    def test_gpu_compute_is_split_into_linear_and_nonlinear(self):
+        system = SYSTEMS['dgx_h100_2x8']
+        linear = eval_gemm(
+            GemmOp('linear', 512, 512, 512, GPU, 'int8'), system.chip)
+        nonlinear = vector_result('nonlinear', 67_000, system)
+        cost = LayerCost()
+        cost.add_op(linear)
+        cost.add_op(nonlinear)
+        bd = cost.breakdown
+        self.assertAlmostEqual(bd.compute_gpu_linear_ns,
+                               linear.t_compute_ns)
+        self.assertAlmostEqual(bd.compute_gpu_nonlinear_ns,
+                               nonlinear.t_compute_ns)
+        self.assertAlmostEqual(
+            bd.compute_gpu_ns,
+            bd.compute_gpu_linear_ns + bd.compute_gpu_nonlinear_ns)
 
 
 class TestTopology(unittest.TestCase):
@@ -432,11 +463,28 @@ class TestStrategy(unittest.TestCase):
         model = models.get_model('Llama2_7B')
         tokens = 16 * 2048
         for name, expect in (('dgx_h100_2x8', 2), ('dgx_b200_1x8', 1),
+                             ('dgx_b200_4tb', 1),
                              ('wafer_lightening_16', 1)):
             with self.subTest(name):
                 plans = [p for p, _ in enumerate_plans(model, SYSTEMS[name], 16,
                                                        tokens)]
                 self.assertEqual(max(p.pp for p in plans), expect)
+
+    def test_dgx_b200_4tb_is_bandwidth_only_control(self):
+        base = SYSTEMS['dgx_b200_1x8']
+        control = SYSTEMS['dgx_b200_4tb']
+        self.assertIs(control.chip, base.chip)
+        self.assertEqual(control.n_chips, base.n_chips)
+        self.assertEqual(control.gemm_precision, base.gemm_precision)
+        self.assertEqual(control.qk_precision, base.qk_precision)
+        self.assertEqual(control.comm_precision, base.comm_precision)
+        self.assertEqual(control.ep_comm_precision, base.ep_comm_precision)
+        self.assertEqual(control.topology.n_chips, base.topology.n_chips)
+        self.assertEqual(control.topology.latency_us, base.topology.latency_us)
+        self.assertEqual(control.topology.bandwidth_utilization,
+                         base.topology.bandwidth_utilization)
+        self.assertEqual(base.topology.link_bw_tbps_bidir, 1.8)
+        self.assertEqual(control.topology.link_bw_tbps_bidir, 4.0)
 
     def test_moe_expert_parallel_is_offered(self):
         model = models.get_model('Qwen3_30B_A3B')
@@ -486,10 +534,36 @@ class TestEndToEnd(unittest.TestCase):
                                                        batch).best
                             # raises if the identity is violated
                             res.breakdown.assert_consistent(res.ttft_ns)
+                            res.ttft_breakdown.assert_consistent(
+                                res.ttft_ns)
+                            self.assertAlmostEqual(
+                                res.breakdown.compute_gpu_ns,
+                                res.breakdown.compute_gpu_linear_ns
+                                + res.breakdown.compute_gpu_nonlinear_ns,
+                                delta=1e-5)
+                            self.assertGreaterEqual(
+                                res.breakdown.compute_electronic_exposed_ns,
+                                0.0)
+                            self.assertLessEqual(
+                                res.breakdown.compute_electronic_exposed_ns,
+                                res.breakdown.compute_electronic_ns
+                                + res.breakdown.opt_elec_transfer_ns + 1e-6)
                             self.assertGreaterEqual(res.breakdown.hbm_total_ns,
                                                     res.breakdown.hbm_ns)
                             self.assertGreater(res.ttft_ns, 0)
                             self.assertGreater(res.throughput_tokens_per_s, 0)
+
+    def test_pp_bubble_is_distributed_across_ttft_categories(self):
+        model = models.get_model('Llama2_7B')
+        system = SYSTEMS['dgx_h100_2x8']
+        batch = make_batch('code', 16, 'mean')
+        result = evaluate.select_best(model, system, batch).best
+        self.assertGreater(result.plan.pp, 1)
+        base = TTFTBreakdown.from_resource_breakdown(result.breakdown)
+        self.assertAlmostEqual(
+            result.ttft_breakdown.total_ns - base.total_ns,
+            result.breakdown.pp_bubble_ns,
+            delta=1e-5)
 
     def test_sample_mode_with_uniform_lengths_matches_mean_mode(self):
         model = models.get_model('Llama2_7B')
@@ -517,7 +591,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertGreater(gains[1], gains[0],
                            'QK^T is O(S^2), so a longer prompt should gain more')
 
-    def test_tp_overlap_works_on_all_four_main_systems(self):
+    def test_tp_overlap_works_on_all_main_systems(self):
         model = models.get_model('Llama2_7B')
         batch = make_batch('code', 16, 'mean')
         for name in MAIN_SYSTEMS:
